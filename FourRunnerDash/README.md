@@ -6,7 +6,7 @@ ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for older
 
 | Page  | Shows |
 |-------|-------|
-| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h or mph), battery volts, intake air temp. On trucks with no trans temp the big cards are coolant and battery volts, and the strip shows engine load instead. GX470 / 4th-gen V8: the strip's last cell is the torque converter temp (T/C) |
+| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h or mph), battery volts, intake air temp. On trucks with no trans temp the big cards are coolant and battery volts, and the strip shows engine load instead. GX470 / 4th-gen V8: the strip's last cell is the torque converter temp (T/C). With `HERO_LAYOUT HERO_SPEED_TRANS` in local_config.h the big cards are speed (with the tire correction) and trans temp, and coolant moves to the strip (it still alarms there) |
 | FUEL  | If the truck reports airflow (MAF): two big cards with fuel economy now and this trip's average (L/100 km or mpg); strip below: long- and short-term fuel trims, both banks. Without MAF: long-term trims bank 1 and 2 in the big cards (bar grows left/right from the centre mark, full at 25 %), strip: short-term trims B1/B2, throttle %, engine load % |
 | CODES | Read stored and pending check-engine codes plus the freeze frame, clear codes (two-tap confirm) |
 | MAINT | Oil change reminder, trans fluid heat minutes, thermostat check, fuel trim watch |

@@ -83,7 +83,7 @@ A CAN truck (GX470, 4th-gen 4Runner) can't be tested in a K-line truck. Before h
 | `PROFILE_NAME` | Printed on the serial monitor at power-on |
 | `HEADER_TITLE` | Name at the top left, up to 11 characters (capitals) |
 | `TRANS_SOURCE` | `TRANS_NONE`, `TRANS_PID_B4` or `TRANS_TOYOTA_EXT` |
-| `HERO_LAYOUT` | `HERO_TRANS_COOLANT` or `HERO_COOLANT_VOLTS` |
+| `HERO_LAYOUT` | `HERO_TRANS_COOLANT`, `HERO_COOLANT_VOLTS` or `HERO_SPEED_TRANS` (speed + trans big, coolant in the strip; set per owner in local_config.h) |
 | `OIL_INTERVAL_KM` | Default oil change interval |
 | `THERMO_OK_C` | Coolant temp that counts as "thermostat opened" |
 

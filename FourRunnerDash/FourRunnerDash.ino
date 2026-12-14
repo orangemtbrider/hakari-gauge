@@ -53,6 +53,7 @@
 // Hero cards on the MAIN page (a vehicle profile sets HERO_LAYOUT)
 #define HERO_TRANS_COOLANT 0  // trans temp + coolant
 #define HERO_COOLANT_VOLTS 1  // coolant + battery volts, for trucks with no trans temp
+#define HERO_SPEED_TRANS   2  // speed + trans temp (owner's choice: coolant moves to the strip)
 
 #if __has_include("local_config.h")
 #include "local_config.h"
@@ -477,6 +478,8 @@ Page page = PAGE_MAIN;
 // Readings the truck or profile doesn't have (trans on a '97, MAF) are skipped.
 #if HERO_LAYOUT == HERO_COOLANT_VOLTS
 const PidId POLL_MAIN[]  = { P_RPM, P_COOLANT, P_SPEED, P_RPM, P_VOLTS, P_IAT, P_RPM, P_LOAD };
+#elif HERO_LAYOUT == HERO_SPEED_TRANS
+const PidId POLL_MAIN[]  = { P_SPEED, P_TRANS, P_RPM, P_SPEED, P_COOLANT, P_VOLTS, P_SPEED, P_IAT };   // speed is a big card: read it more often
 #else
 const PidId POLL_MAIN[]  = { P_RPM, P_TRANS, P_SPEED, P_RPM, P_COOLANT, P_VOLTS, P_RPM, P_IAT };
 #endif
@@ -913,6 +916,9 @@ const int STRIP_X = 12, STRIP_Y = 154, STRIP_W = 296, STRIP_H = 50, STRIP_CELL =
 #if HERO_LAYOUT == HERO_COOLANT_VOLTS
 const PidId MAIN_HERO[2]  = { P_COOLANT, P_VOLTS };              // no trans temp on this truck
 const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_IAT, P_LOAD };
+#elif HERO_LAYOUT == HERO_SPEED_TRANS
+const PidId MAIN_HERO[2]  = { P_SPEED, P_TRANS };
+const PidId MAIN_STRIP[4] = { P_RPM, P_COOLANT, P_VOLTS, P_IAT };   // coolant still alarms here
 #elif TRANS_SOURCE == TRANS_TOYOTA_EXT
 const PidId MAIN_HERO[2]  = { P_TRANS, P_COOLANT };
 const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_VOLTS, P_TRANS2 };   // T/C = torque converter
@@ -983,6 +989,10 @@ void drawHeroBar(int x, int y, PidId id, int level, uint16_t bg) {
       if (len < 0) gfx->fillRect(mid + len, y, -len, H, fill);
     }
     gfx->fillRect(mid, y - 2, 1, H + 4, level ? C_ALARM_TEXT : C_DIM);
+  } else if (show && id == P_SPEED) {
+    // Display scale only: 0 to 130 km/h (about 80 mph) full
+    int len = (int)roundf(constrain(r.value / 130.0f, 0.0f, 1.0f) * W);
+    if (len > 0) gfx->fillRect(x, y, len, H, fill);
   } else if (show && id == P_VOLTS) {
     // Display scale only: 10 V empty to 16 V full (charging sits around 14 V)
     int len = (int)roundf(constrain((r.value - 10.0f) / 6.0f, 0.0f, 1.0f) * W);
@@ -1000,7 +1010,7 @@ void drawHero(int slot, PidId id, bool force) {
   String v = formatValue(id);
 
   // Top line: label (or TRANS's "105C IN ~6 MIN" warning) left, trip max right
-  String left = label(id), right = "";
+  String left = id == P_SPEED ? String(unitMi ? "SPEED  MPH" : "SPEED  KM/H") : String(label(id)), right = "";
   uint16_t lc = level ? C_ALARM_TEXT : C_DIM, rc = lc;
   int arrow = 0;
   if (id == P_TRANS) {
@@ -1048,7 +1058,7 @@ void drawHero(int slot, PidId id, bool force) {
     const int base = y0 + 82;
     String unit = "";
     if (r.valid && !r.unsupported)
-      unit = isTemp(id) ? String("\xb0") + tempUnit() : id == P_VOLTS ? String("V") : isEcon(id) ? String("") : String("%");
+      unit = isTemp(id) ? String("\xb0") + tempUnit() : id == P_VOLTS ? String("V") : (isEcon(id) || id == P_SPEED) ? String("") : String("%");
     int vw = smoothWidth(FONT_BIG, v.c_str(), 0);
     if (14 + vw + 3 + smoothWidth(FONT_MED, unit.c_str(), 0) > 136) unit = "";   // too wide: drop the unit
     int end = cvText(FONT_BIG, v.c_str(), x0 + 14, base, fg, 0);
