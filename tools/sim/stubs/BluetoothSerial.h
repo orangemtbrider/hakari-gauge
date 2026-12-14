@@ -11,7 +11,7 @@ struct BTAdvertisedDevice {
   std::string getName() { return ""; }
 };
 struct BTScanResults { int getCount() { return 0; } BTAdvertisedDevice *getDevice(int) { return nullptr; } };
-struct BluetoothSerial : public Print {
+struct BluetoothSerial : public Stream {
   bool begin(const char *, bool = false) { return true; }
   bool setPin(const char *, int = 0) { return true; }
   bool connect(const char *) { return false; }
@@ -21,6 +21,6 @@ struct BluetoothSerial : public Print {
   bool disconnect() { return true; }
   BTScanResults *getScanResults() { return nullptr; }
   size_t write(uint8_t) override { return 1; }
-  int available() { return 0; }
-  int read() { return -1; }
+  int available() override { return 0; }
+  int read() override { return -1; }
 };

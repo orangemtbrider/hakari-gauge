@@ -25,3 +25,6 @@
 #ifndef THERMO_OK_C
 #define THERMO_OK_C    80           // 2UZ-FE thermostat opens 80-84 C (2UZ-FE repair manual RM630E, service data)
 #endif
+#ifndef THERMO_OK_MAX_C
+#define THERMO_OK_MAX_C 84          // top of that opening range: the learned threshold's ceiling (thermo_learn.h)
+#endif

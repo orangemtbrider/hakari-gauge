@@ -48,6 +48,7 @@ inline void pinMode(int, int) {}
 inline void digitalWrite(int, int) {}
 inline int  digitalRead(int) { return 0; }
 int  analogRead(int pin);                // the light sensor: stress.cpp sets it
+uint32_t analogReadMilliVolts(int pin);  // the wired board's battery divider: stress.cpp
 inline void analogSetPinAttenuation(int, int) {}
 void tone(int pin, int freq, int ms = 0); // recorded (beep counting)
 inline void noTone(int) {}

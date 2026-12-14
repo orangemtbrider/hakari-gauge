@@ -10,8 +10,9 @@ You pick one in `FourRunnerDash/local_config.h`. That file isn't shared on GitHu
 | `4runner_3rdgen_no_trans.h` | 4Runner '96–'98, or any manual | 4RUNNER | None | Coolant + volts | No |
 | `tacoma_1stgen_auto.h` | Tacoma '99–'04 automatic | TACOMA | Mode 01 PID B4 (assumed, unverified) | Trans + coolant | No |
 | `tacoma_1stgen_no_trans.h` | Tacoma '96–'98, or any manual | TACOMA | None | Coolant + volts | No |
-| `gx470.h` | Lexus GX470 | GX470 | Mode 21 PID D9 on 2005+ CAN, pan + torque converter (unverified); B4 on 2003–04 | Trans + coolant, converter in the strip | No |
-| `4runner_4thgen_v8.h` | 4Runner 4th gen V8 | 4RUNNER | Same as the GX470 | Trans + coolant, converter in the strip | No |
+| `gx470.h` | Lexus GX470 | GX470 | Mode 21 PID D9 on 2005+ CAN, pan + torque converter (unverified); B4 on 2003–04; cold-start self-check; learned thermostat threshold (80–84 °C) | Trans + coolant, converter in the strip | No |
+| `4runner_4thgen_v8.h` | 4Runner 4th gen V8 | 4RUNNER | Same as the GX470 (including the self-check and learned thermostat threshold) | Trans + coolant, converter in the strip | No |
+| `4runner_4thgen_v6.h` | 4Runner 4th gen V6 (2003–09) | 4RUNNER | Same requests as the V8 (unverified on a V6); cold-start self-check on every year; thermostat 80–84 °C (manual) with a learned threshold | Trans + coolant, converter in the strip | No |
 | `landcruiser_80.h` | Land Cruiser 80, '96–'97 (1FZ-FE, OBD-II) | LC80 | None | Coolant + volts | No |
 
 Each profile file explains its choices and where they come from. A trans temp the truck doesn't answer just shows **N/A**; it never shows a made-up number.
@@ -68,7 +69,7 @@ Display units in the template are only the **first power-on** default. The owner
 #include "profiles/gx470.h"
 ```
 
-A CAN truck (GX470, 4th-gen 4Runner) can't be tested in a K-line truck. Before handing it over, plan a five-minute check in the owner's truck: TRANS and T/C should fill in and move with driving. The serial monitor (115200 baud) prints each `21D9 reply` so the bytes can be compared with Techstream or a ScanGauge.
+A CAN truck (GX470, 4th-gen 4Runner) can't be tested in a K-line truck. Before handing it over, plan a five-minute check in the owner's truck: TRANS and T/C should fill in and move with driving. Do it from a cold start if you can: the dash's byte self-check needs one (the card reads TRANS? until then, then TRANS). The serial monitor (115200 baud) prints each `21D9 reply` so the bytes can be compared with Techstream or a ScanGauge.
 
 ### Example: '97 4Runner manual, metric
 
@@ -83,11 +84,11 @@ A CAN truck (GX470, 4th-gen 4Runner) can't be tested in a K-line truck. Before h
 | `PROFILE_NAME` | Printed on the serial monitor at power-on |
 | `HEADER_TITLE` | Name at the top left, up to 11 characters (capitals) |
 | `TRANS_SOURCE` | `TRANS_NONE`, `TRANS_PID_B4` or `TRANS_TOYOTA_EXT` |
-| `HERO_LAYOUT` | `HERO_TRANS_COOLANT` or `HERO_COOLANT_VOLTS` |
+| `HERO_LAYOUT` | `HERO_TRANS_COOLANT`, `HERO_COOLANT_VOLTS` or `HERO_SPEED_TRANS` (speed + trans big, coolant in the strip; set per owner in local_config.h) |
 | `OIL_INTERVAL_KM` | Default oil change interval |
 | `THERMO_OK_C` | Coolant temp that counts as "thermostat opened" |
 
-`TOYOTA_EXT_PAN_BYTE` and `TOYOTA_EXT_TC_BYTE` (only for `TRANS_TOYOTA_EXT`) say which bytes of the 21D9 reply hold the two temperatures. Leave them alone unless a check against Techstream shows the reading is off (see the notes by `TRANS_TOYOTA_EXT` in the sketch).
+`TOYOTA_EXT_PAN_BYTE` and `TOYOTA_EXT_TC_BYTE` (only for `TRANS_TOYOTA_EXT`) say which bytes of the 21D9 reply hold the two temperatures. Leave them alone unless a check against Techstream shows the reading is off (see the notes by `TRANS_TOYOTA_EXT` in the sketch). The dash also tries one byte earlier by itself and keeps whichever matches the coolant on a cold start (`TOYOTA_EXT_AUTO_CHECK`, on by default).
 
 ## Adding a profile
 

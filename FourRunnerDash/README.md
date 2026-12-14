@@ -6,7 +6,7 @@ ESP32 "Cheap Yellow Display" (DIYmalls ESP32-2432S028R) + Veepeak VP11 for older
 
 | Page  | Shows |
 |-------|-------|
-| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h or mph), battery volts, intake air temp. On trucks with no trans temp the big cards are coolant and battery volts, and the strip shows engine load instead. GX470 / 4th-gen V8: the strip's last cell is the torque converter temp (T/C) |
+| MAIN  | Two big cards: trans temp and coolant temp (each with this trip's max and a gauge bar). Strip below: RPM, speed (km/h or mph), battery volts, intake air temp. On trucks with no trans temp the big cards are coolant and battery volts, and the strip shows engine load instead. GX470 / 4th-gen V8: the strip's last cell is the torque converter temp (T/C). With `HERO_LAYOUT HERO_SPEED_TRANS` in local_config.h the big cards are speed (with the tire correction) and trans temp, and coolant moves to the strip (it still alarms there) |
 | FUEL  | If the truck reports airflow (MAF): two big cards with fuel economy now and this trip's average (L/100 km or mpg); strip below: long- and short-term fuel trims, both banks. Without MAF: long-term trims bank 1 and 2 in the big cards (bar grows left/right from the centre mark, full at 25 %), strip: short-term trims B1/B2, throttle %, engine load % |
 | CODES | Read stored and pending check-engine codes plus the freeze frame, clear codes (two-tap confirm) |
 | MAINT | Oil change reminder, trans fluid heat minutes, thermostat check, fuel trim watch |
@@ -50,6 +50,8 @@ The sketch is set up for a '99–'02 4Runner automatic out of the box. For any o
 
 The profiles (`4runner_3rdgen_auto`, `4runner_3rdgen_no_trans`, `tacoma_1stgen_auto`, `tacoma_1stgen_no_trans`, `gx470`, `4runner_4thgen_v8`, `landcruiser_80`), what each one changes and ready-made `local_config.h` templates (units on first power-on, adapter address, oil interval) are in [`profiles/README.md`](profiles/README.md). `local_config.h` is never shared on GitHub, so each dash can have its own.
 
+**Wired link (in development).** `#define OBD_LINK OBD_LINK_WIRED` in `local_config.h` builds the dash without Bluetooth: it talks to the truck itself through a K-line chip and a CAN chip on a small carrier board (pins in the USER SETTINGS block, `WIRED_*`), and picks the protocol on its own. The code is in `src/wired/` and is tested only against the simulated trucks in `tools/stress` so far, not on a truck. Bluetooth (`OBD_LINK_BT`, the VP11) stays the default.
+
 Only the '99 4Runner automatic has been tested on a real truck. The GX470 and 4th-gen 4Runner trans temps use a different, Toyota-specific request that owners have published but that hasn't been checked on one of those trucks for this project yet.
 
 ## 2. Upload to the board
@@ -85,6 +87,8 @@ Toyota's trans temp code (mode 01 PID B4) is unofficial. It's the same one ScanG
 If it always matches coolant, or shows **N/A**, your ECU isn't reporting it. A manual transmission will always show N/A (use a `no_trans` profile, which puts coolant and volts in the big cards instead).
 
 **GX470 and 4th-gen 4Runner V8 (2005+, CAN):** these use Toyota's mode 21 PID D9 request to the engine computer, as published by owners using Torque Pro and ScanGauge. It's a read-only request, like the others, and it has two sensors: the pan (TRANS card) and the torque converter (**T/C** in the strip). It's **unverified** on these trucks for this project. Check both against Techstream or a ScanGauge if you can. The serial monitor prints every `21D9 reply` so the bytes can be compared. 2003–04 trucks use an older protocol: the dash spots that and asks for mode 01 PID B4 instead. The dash only sends the D9 request when the adapter reports an 11-bit CAN bus, and it sets the adapter back to the normal "all ECUs" address straight after.
+
+**Trans byte self-check (D9 trucks):** the sources disagree on which bytes of the D9 reply hold the pan temperature, so the dash decodes both candidates. On a cold start (parked for hours: coolant at most 40 °C and within 6 °C of intake air, engine running under 2 minutes) it keeps the one that reads within 8 °C of the coolant and saves it. Until that first cold start the card says **TRANS?** and still alarms. If neither candidate matches on two cold starts in a row, the card shows **N/A** with a **TRANS CHECK** badge instead of a number that could be wrong. A later cold start that matches clears it. **SCAN TRUCK** on an already-scanned dash starts the check over (for moving it to another truck). `TOYOTA_EXT_AUTO_CHECK 0` in `local_config.h` turns the check off.
 
 ---
 
@@ -136,6 +140,8 @@ Every trip, the dash watches whether coolant reaches **80 °C** within **15 minu
 - **CHECK (72 C)**: it didn't warm up in time. The header also shows **THERMOSTAT?** for the rest of the trip.
 
 One CHECK on a -30 °C day could be a fluke. Several in a row means it's worth having the thermostat looked at. The 80 °C figure (`THERMO_OK_C`) comes from the vehicle profile: the 5VZ-FE and 2UZ-FE thermostats open at 80–84 °C per their repair manuals, and the Land Cruiser 80's 1FZ-FE at about 82 °C. Check it against your repair manual.
+
+**Learned threshold (GX470 and 4th-gen V8 and V6 profiles):** the 2UZ-FE and 1GR-FE thermostats open at 80–84 °C (their repair manuals' cooling service data). The check starts at 80 °C. After 8 trips that pass, the dash takes the median of those trips' warm coolant level, subtracts 6 °C, and uses that as the threshold, never below 80 °C and never above 84 °C. A truck that normally runs 92 °C but only reaches 81 °C (a thermostat sticking open) then gets CHECK, which the plain 80 °C check would miss. The learned value is saved and then frozen, so a thermostat that fails slowly can't pull it down. **SCAN TRUCK** on an already-scanned dash starts it over. Another profile can turn it on by setting `THERMO_OK_MAX_C` to the top of its manual's opening range.
 
 ## Trans fluid heat minutes
 
@@ -220,6 +226,14 @@ At power-on the dash plays a ~3.3 s intro: a chrome emblem spins in and settles 
 - The connection screens use the same chrome "4RUNNER" lettering as their title, with **DASH** underneath (`title_screen.png` in the same preview folder).
 - With the serial monitor open, the board prints `Boot animation: N frames in M ms (X fps)` at start-up.
 
+## Custom boot video
+Instead of the startup animation, a dash can play its own short boot video (about 4.6 s). The video is rendered on a computer, not drawn live, so it can use soft light, glow, blur and smooth fonts.
+- Make one with `tools/bootvideo/render.py` (Python 3 with numpy, scipy and Pillow; ffmpeg for the preview). Scenes: `skyline`, `topo`, `crawler`, `annoyed`, `chrome`. Example: `python3 tools/bootvideo/render.py crawler --name "Your name" --line1 "2.5in lift" --out preview --install`. It writes `preview/preview.mp4` and `preview/poster.png` to check first; `--install` copies `boot_video_data.h` into the `FourRunnerDash` folder.
+- Upload as usual. If `boot_video_data.h` is present, the video plays instead of the startup animation; delete the file to go back. It's ignored by git, so your name stays off GitHub.
+- Size: each frame stores only what changed, as small JPEGs (decoded by the ESP32's built-in decoder). Videos are 0.2–1.4 MB; the firmware leaves about 1.8 MB free.
+- With the serial monitor open, the board prints `Boot video: N frames in M ms (X fps)`. It never skips frames, so if the board decodes slower than 15 fps the video just runs a little longer.
+- The text uses Montserrat (SIL Open Font License 1.1, see `licenses/`), baked into the frames.
+
 ## The light on the back of the board
 INFO > **LED MODE** cycles **STATUS** (green while the ECU is answering), **RAINBOW** (slow colour cycle, dimmer at night) and **OFF**. Your choice is remembered. In every mode an alarm still takes over the light (amber, or flashing red), and it shows blue while looking for the adapter. On the bench, with the board on USB, sending the line `rainbow` at 115200 baud plays one colour cycle so you can see it without the truck.
 
@@ -279,5 +293,5 @@ CODES > **CLEAR**, lift your finger, then tap **CONFIRM** within 5 s. CONFIRM ha
 - Unplug the VP11 if the truck will sit for more than a few days, so it doesn't drain the battery.
 
 ## Ideas for v2
-- Wi-Fi phone dashboard (password-protected)
-- SD card logging of trips (the CYD's SD slot shares pins with the touch controller, so this needs some pin juggling)
+- Firmware updates from a browser over USB (the No FS partition layout leaves room for it)
+- SD card logging of trips (the CYD's microSD slot is on its own SPI pins: 18/19/23, CS 5)

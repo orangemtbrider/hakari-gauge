@@ -29,7 +29,6 @@
 */
 
 #include <esp_arduino_version.h>
-#include <BluetoothSerial.h>
 #include "src/ELMduino/ELMduino.h"   // ELMduino 3.4.1 with two crash fixes (src/ELMduino/ELMduino.cpp)
 #include <Arduino_GFX_Library.h>
 #include <SPI.h>
@@ -53,9 +52,28 @@
 // Hero cards on the MAIN page (a vehicle profile sets HERO_LAYOUT)
 #define HERO_TRANS_COOLANT 0  // trans temp + coolant
 #define HERO_COOLANT_VOLTS 1  // coolant + battery volts, for trucks with no trans temp
+#define HERO_SPEED_TRANS   2  // speed + trans temp (owner's choice: coolant moves to the strip)
+
+// How the dash reaches the truck (OBD_LINK). Bluetooth to an ELM327-type adapter
+// (VP11) is for test units and DIY builds; wired (K-line + CAN through the
+// carrier board, Bluetooth off) is for sold units. See src/wired/.
+#define OBD_LINK_BT       0
+#define OBD_LINK_WIRED    1
 
 #if __has_include("local_config.h")
 #include "local_config.h"
+#endif
+
+#ifndef OBD_LINK
+#define OBD_LINK           OBD_LINK_BT
+#endif
+#if OBD_LINK == OBD_LINK_WIRED
+#include "src/wired/wired_elm.h"
+#ifndef HAKARI_HOST
+#include "src/wired/esp32_ports.h"
+#endif
+#else
+#include <BluetoothSerial.h>
 #endif
 
 // Firmware version: bump it for every release (shown on INFO and sent over USB
@@ -101,16 +119,27 @@
 //  - Torque converter temp: same formula on bytes G,H. One source only (an '09 V8
 //    owner), and one 4th-gen owner could only get the pan temp.
 //  - Not settled: one ScanGauge variant (RXF 046105D90000, RXD 4008) reads, by our
-//    reading of ScanGauge's bit numbering, a single byte one place earlier. If the dash's pan temp is off by a lot from
-//    Techstream, try TOYOTA_EXT_PAN_BYTE 3 / TOYOTA_EXT_TC_BYTE 5 in local_config.h.
+//    reading of ScanGauge's bit numbering, a single byte one place earlier. The dash
+//    checks this itself (trans_check.h): it decodes both layouts and, on the first
+//    cold start, keeps the one that reads like the coolant. Until then the tile says
+//    TRANS?; if neither matches, N/A and a TRANS CHECK badge instead of a wrong number.
+//    TOYOTA_EXT_AUTO_CHECK 0 turns this off and always uses the bytes below.
 //  - 2003-04 trucks are ISO/KWP, not CAN; the dash then asks mode 01 PID B4 instead,
-//    reported working on 2003-04 GX470s (same ih8mud thread).
+//    reported working on 2003-04 GX470s (same ih8mud thread). The same cold-start check
+//    confirms or rejects the B4 reading there (one candidate instead of two).
 #ifndef TOYOTA_EXT_PAN_BYTE
 #define TOYOTA_EXT_PAN_BYTE 4      // E: data bytes counted from 0 after "61D9"
 #endif
 #ifndef TOYOTA_EXT_TC_BYTE
 #define TOYOTA_EXT_TC_BYTE  6      // G
 #endif
+#ifndef TOYOTA_EXT_AUTO_CHECK
+#define TOYOTA_EXT_AUTO_CHECK 1    // cold-start check of the byte layout (see above)
+#endif
+#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE < 1 || TOYOTA_EXT_TC_BYTE < 1)
+#error "TOYOTA_EXT_AUTO_CHECK also tries one byte earlier: the configured bytes must be 1 or more"
+#endif
+#include "trans_check.h"
 
 // Bluetooth name of the OBD adapter. Alex's VP11 (Android version) shows up as
 // "OBDII" (seen by the dash's own scan, 2026-12-06). If the exact name doesn't
@@ -136,6 +165,33 @@ const char *OBD_NAMES[] = { "OBDII", "OBD2", "VEEPEAK", "OBDLINK*" };
 #define OBD_MAC_BYTES      { 0x00, 0x1D, 0xA5, 0x00, 0x00, 0x00 }
 #endif
 uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
+
+// Wired link pins (OBD_LINK_WIRED). CYD defaults: GPIO 22 and 27 are free outputs,
+// 35 is input-only. One RX pin serves both transceivers (wired-AND through
+// Schottky diodes with a pull-up); only one protocol is ever active at a time.
+#ifndef WIRED_KLINE_TX_PIN
+#define WIRED_KLINE_TX_PIN 22
+#endif
+#ifndef WIRED_CAN_TX_PIN
+#define WIRED_CAN_TX_PIN   27
+#endif
+#ifndef WIRED_RX_PIN
+#define WIRED_RX_PIN       35
+#endif
+// Battery volts at the OBD port through a divider (-1 = no divider on this board).
+// WIRED_VBAT_RATIO = (R1 + R2) / R2.
+#ifndef WIRED_VBAT_PIN
+#define WIRED_VBAT_PIN     -1
+#endif
+#ifndef WIRED_VBAT_RATIO
+#define WIRED_VBAT_RATIO   5.7
+#endif
+// Does the link report battery volts (ATRV)? An ELM327 adapter does.
+#if OBD_LINK == OBD_LINK_WIRED && WIRED_VBAT_PIN < 0
+#define LINK_HAS_VBAT      0
+#else
+#define LINK_HAS_VBAT      1
+#endif
 
 // Units shown on the very first power-on. After that, INFO > UNITS switches them
 // and the choice is remembered. Alarms and saved values always work in °C and km.
@@ -190,6 +246,10 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 // To turn it on for your own dash, put this in local_config.h:
 //   #define BOOT_ANIMATION true
 // Never runs after a freeze restart.
+//
+// Custom boot video instead: render one on a Mac with tools/bootvideo/render.py
+// (--install puts boot_video_data.h in this folder, not shared). When that file
+// is here, the video plays at power-on in place of the emblem.
 #ifndef BOOT_ANIMATION
 #define BOOT_ANIMATION     false
 #endif
@@ -227,6 +287,13 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #ifndef THERMO_DRIVE_MIN
 #define THERMO_DRIVE_MIN   15
 #endif
+// Learned threshold (thermo_learn.h): a profile that sets THERMO_OK_MAX_C to the top of
+// the manual's opening range lets the dash raise the threshold, up to that, to suit
+// this truck's normal warm level. Not set = the plain THERMO_OK_C check.
+#ifndef THERMO_OK_MAX_C
+#define THERMO_OK_MAX_C    THERMO_OK_C
+#endif
+#include "thermo_learn.h"
 
 // Trans fluid heat: minutes at or above TRANS_HOT_C since the last fluid change.
 // TRANS_HEAT_LIMIT_MIN is a starting point, NOT a Toyota figure: set your own.
@@ -378,11 +445,30 @@ uint8_t OBD_MAC[6] = OBD_MAC_BYTES;
 #include "font_smooth.h"   // smooth number/label font (tools/make_font.py)
 #include "wordmark_hakari.h" // connection-screen title (tools/make_wordmark.py)
 static_assert(sizeof(HEADER_TITLE) <= 12, "HEADER_TITLE is longer than 11 characters");
+#if __has_include("boot_video_data.h")
+#include "boot_video_data.h"     // this dash's boot video (tools/bootvideo/render.py)
+#include "boot_player.h"
+#define HAVE_BOOT_VIDEO    1
+#else
+#define HAVE_BOOT_VIDEO    0
+#endif
 
 // =====================================================================
 //  Globals
 // =====================================================================
+#if OBD_LINK == OBD_LINK_WIRED
+float wiredVbat();   // below, with the other link helpers
+#ifndef HAKARI_HOST
+wired::Esp32KLinePort kPort(Serial2, WIRED_RX_PIN, WIRED_KLINE_TX_PIN);
+wired::Esp32CanPort   cPort(WIRED_CAN_TX_PIN, WIRED_RX_PIN);
+#else
+extern wired::KLinePort &kPort;   // the stress harness's fake trucks
+extern wired::CanPort   &cPort;
+#endif
+wired::WiredElm obdLink(kPort, cPort, wiredVbat);
+#else
 BluetoothSerial SerialBT;
+#endif
 ELM327 elm;
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, TFT_MISO, HSPI);
@@ -477,10 +563,12 @@ Page page = PAGE_MAIN;
 // Readings the truck or profile doesn't have (trans on a '97, MAF) are skipped.
 #if HERO_LAYOUT == HERO_COOLANT_VOLTS
 const PidId POLL_MAIN[]  = { P_RPM, P_COOLANT, P_SPEED, P_RPM, P_VOLTS, P_IAT, P_RPM, P_LOAD };
+#elif HERO_LAYOUT == HERO_SPEED_TRANS
+const PidId POLL_MAIN[]  = { P_SPEED, P_TRANS, P_RPM, P_SPEED, P_COOLANT, P_VOLTS, P_SPEED, P_IAT };   // speed is a big card: read it more often
 #else
 const PidId POLL_MAIN[]  = { P_RPM, P_TRANS, P_SPEED, P_RPM, P_COOLANT, P_VOLTS, P_RPM, P_IAT };
 #endif
-const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_MAF, P_LTFT2, P_COOLANT, P_TPS, P_LOAD, P_MAF };
+const PidId POLL_FUEL[]  = { P_STFT1, P_STFT2, P_TRANS, P_LTFT1, P_SPEED, P_MAF, P_LTFT2, P_COOLANT, P_TPS, P_LOAD, P_MAF, P_VOLTS };   // volts: key-off check
 const PidId POLL_CODES[] = { P_TRANS, P_SPEED, P_COOLANT, P_RPM, P_SPEED, P_VOLTS };   // also MAINT
 
 uint8_t pollIndex = 0;
@@ -585,6 +673,11 @@ float    prevCoolant = NO_TEMP, tripMaxCoolant = NO_TEMP;
 uint32_t driveMs = 0;           // this trip's time above 20 km/h
 enum ThermoVerdict { TH_PENDING, TH_OK, TH_CHECK };
 ThermoVerdict thermo = TH_PENDING;
+// Learned thermostat threshold (thermo_learn.h). Samples are saved; frozen once full.
+uint8_t  thSamples[THERMO_LEARN_TRIPS];
+uint8_t  thCount   = 0;
+bool     thSampled = false;     // this trip's sample has been taken (or skipped)
+float    thOkC     = THERMO_OK_C;
 
 // Fuel trim watch (this trip only). Index 0 = bank 1, 1 = bank 2.
 int      ftOut[2]  = { 0, 0 };          // consecutive readings out of range
@@ -624,9 +717,28 @@ bool unitMi = USE_MPH;
 // reports an 11-bit CAN protocol; other protocols get mode 01 PID B4 instead.
 bool    protoKnown = false;        // ATDPN asked since this connection
 bool    extTrans   = false;        // use the 21D9 request for trans temp
+uint32_t protoRetryAt = 0;          // ATDPN didn't name a protocol: ask again after this
+bool    canProto   = false;        // adapter is on CAN (ISO 15765): code replies carry a count byte
 uint8_t extStep    = 0;            // 0 idle, 1 header set, 2 request sent, 3 header restored
 int     extGot     = 0;            // result of the 21D9 reply, held until the header is back
 float   extPan = 0, extTc = 0;
+// Byte-layout self-check (trans_check.h). extLay is saved; one verdict per cold start.
+uint8_t extLay      = EXT_UNCHECKED;
+uint8_t extMisses   = 0;           // cold starts in a row where neither layout matched (saved)
+bool    extColdDone = false;       // this cold start has been judged (re-armed once warm)
+int     extG[2] = { 0, 0 };        // each layout's decode of the last reply (decodeToyotaExt result)
+float   extP[2] = { 0, 0 }, extT[2] = { 0, 0 };
+uint8_t extVotes[4] = { 0, 0, 0, 0 };   // cold replies this cold start: L0, L1, neither, both
+const uint8_t EXT_VOTES_NEEDED = 3;      // cold replies judged before a verdict
+
+// The cold-start check runs on every TRANS_TOYOTA_EXT truck once its protocol is known:
+// 2005+ CAN (21D9, two byte layouts) and 2003-04 KWP/ISO (mode 01 PID B4, one layout,
+// so there it simply checks that B4 reads like a real trans temp).
+bool extCheckActive() {
+  return TOYOTA_EXT_AUTO_CHECK && TRANS_SOURCE == TRANS_TOYOTA_EXT && protoKnown;
+}
+// Trans temp shown with a "?" because it hasn't been checked on this truck yet
+bool extUnconfirmed() { return extCheckActive() && extLay == EXT_UNCHECKED; }
 
 // Fuel economy (this trip = since power-on, like the trip max temps)
 double   tripFuelL = 0;            // litres used while MAF and speed were both being read
@@ -648,6 +760,7 @@ uint32_t engineRunSince = 0;
 // Supported-PID scan (saved)
 uint32_t pidMask[3] = { 0, 0, 0 };   // PIDs 01-20, 21-40, 41-60; MSB = lowest PID
 bool     scanned = false;
+bool     scanByUser = false;         // the next scan was asked for with SCAN TRUCK
 bool     scanTried = false;          // scanned since this connection (the saved mask
                                     // is used until then, so a unit moved from another
                                     // truck or the bench simulator can't keep hiding
@@ -913,6 +1026,9 @@ const int STRIP_X = 12, STRIP_Y = 154, STRIP_W = 296, STRIP_H = 50, STRIP_CELL =
 #if HERO_LAYOUT == HERO_COOLANT_VOLTS
 const PidId MAIN_HERO[2]  = { P_COOLANT, P_VOLTS };              // no trans temp on this truck
 const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_IAT, P_LOAD };
+#elif HERO_LAYOUT == HERO_SPEED_TRANS
+const PidId MAIN_HERO[2]  = { P_SPEED, P_TRANS };
+const PidId MAIN_STRIP[4] = { P_RPM, P_COOLANT, P_VOLTS, P_IAT };   // coolant still alarms here
 #elif TRANS_SOURCE == TRANS_TOYOTA_EXT
 const PidId MAIN_HERO[2]  = { P_TRANS, P_COOLANT };
 const PidId MAIN_STRIP[4] = { P_RPM, P_SPEED, P_VOLTS, P_TRANS2 };   // T/C = torque converter
@@ -935,6 +1051,10 @@ bool isEcon(PidId id) { return id == P_ECON || id == P_TRIPECON; }
 // Labels that depend on the units
 const char *label(PidId id) {
   if (id == P_ECON) return unitMi ? "MPG" : "L/100 KM";
+  if (extUnconfirmed()) {                          // byte layout not checked yet: say so
+    if (id == P_TRANS)  return "TRANS?";
+    if (id == P_TRANS2) return "T/C?";
+  }
   return LABELS[id];
 }
 
@@ -983,6 +1103,10 @@ void drawHeroBar(int x, int y, PidId id, int level, uint16_t bg) {
       if (len < 0) gfx->fillRect(mid + len, y, -len, H, fill);
     }
     gfx->fillRect(mid, y - 2, 1, H + 4, level ? C_ALARM_TEXT : C_DIM);
+  } else if (show && id == P_SPEED) {
+    // Display scale only: 0 to 130 km/h (about 80 mph) full
+    int len = (int)roundf(constrain(r.value / 130.0f, 0.0f, 1.0f) * W);
+    if (len > 0) gfx->fillRect(x, y, len, H, fill);
   } else if (show && id == P_VOLTS) {
     // Display scale only: 10 V empty to 16 V full (charging sits around 14 V)
     int len = (int)roundf(constrain((r.value - 10.0f) / 6.0f, 0.0f, 1.0f) * W);
@@ -1000,7 +1124,7 @@ void drawHero(int slot, PidId id, bool force) {
   String v = formatValue(id);
 
   // Top line: label (or TRANS's "105C IN ~6 MIN" warning) left, trip max right
-  String left = label(id), right = "";
+  String left = id == P_SPEED ? String(unitMi ? "SPEED  MPH" : "SPEED  KM/H") : String(label(id)), right = "";
   uint16_t lc = level ? C_ALARM_TEXT : C_DIM, rc = lc;
   int arrow = 0;
   if (id == P_TRANS) {
@@ -1048,7 +1172,7 @@ void drawHero(int slot, PidId id, bool force) {
     const int base = y0 + 82;
     String unit = "";
     if (r.valid && !r.unsupported)
-      unit = isTemp(id) ? String("\xb0") + tempUnit() : id == P_VOLTS ? String("V") : isEcon(id) ? String("") : String("%");
+      unit = isTemp(id) ? String("\xb0") + tempUnit() : id == P_VOLTS ? String("V") : (isEcon(id) || id == P_SPEED) ? String("") : String("%");
     int vw = smoothWidth(FONT_BIG, v.c_str(), 0);
     if (14 + vw + 3 + smoothWidth(FONT_MED, unit.c_str(), 0) > 136) unit = "";   // too wide: drop the unit
     int end = cvText(FONT_BIG, v.c_str(), x0 + 14, base, fg, 0);
@@ -1188,8 +1312,8 @@ void fullRedraw() {
 void updateStatus() {
   String s;
   uint16_t c;
-  if (conn == CS_BT_CONNECTING)      { s = "BT CONNECTING...";   c = C_WARN; }
-  else if (conn == CS_ELM_INIT)      { s = "ADAPTER INIT...";    c = C_WARN; }
+  if (conn == CS_BT_CONNECTING)      { s = OBD_LINK == OBD_LINK_WIRED ? "STARTING..." : "BT CONNECTING...";   c = C_WARN; }
+  else if (conn == CS_ELM_INIT)      { s = OBD_LINK == OBD_LINK_WIRED ? "OBD INIT..." : "ADAPTER INIT...";    c = C_WARN; }
   else if (keyOffQuiet())            { s = "KEY OFF?";           c = C_DIM; }
   else if (!ecuSeen)                 { s = "WAITING FOR ECU";    c = C_WARN; }
   else if (consecutiveFails >= 6)    { s = "ECU NOT RESPONDING"; c = C_CRIT; }
@@ -1228,6 +1352,7 @@ void splash(const String &line1, const String &line2) {
 // =====================================================================
 //  Connection
 // =====================================================================
+#if OBD_LINK == OBD_LINK_BT
 // Does a Bluetooth name look like our OBD adapter? Exact match ignoring capitals,
 // so "OBDii" counts but a music transmitter never does.
 // A name in OBD_NAMES ending in * matches any name starting with it.
@@ -1384,6 +1509,29 @@ void listNearby() {
     if (foundObdAddr.length() == 0 && isObdName(name.c_str())) foundObdAddr = addr;
   }
 }
+#endif  // OBD_LINK == OBD_LINK_BT
+
+// The link the ELMduino code talks through: Bluetooth to an adapter, or the
+// wired link's own ELM327-style interpreter (src/wired/wired_elm.h).
+#if OBD_LINK == OBD_LINK_WIRED
+// Battery volts at the OBD port (NAN on a board without the divider)
+float wiredVbat() {
+#if WIRED_VBAT_PIN >= 0
+  return analogReadMilliVolts(WIRED_VBAT_PIN) * WIRED_VBAT_RATIO / 1000.0f;
+#else
+  return NAN;
+#endif
+}
+Stream &obdStream() { return obdLink; }
+bool linkUp()       { return true; }          // the cable is the link
+void linkDrop()     { obdLink.close(); }
+const uint16_t ELM_TIMEOUT_MS = 6000;         // a K-line search can take ~4 s
+#else
+Stream &obdStream() { return SerialBT; }
+bool linkUp()       { return SerialBT.connected(); }
+void linkDrop()     { SerialBT.disconnect(); }
+const uint16_t ELM_TIMEOUT_MS = 4000;
+#endif
 
 // Reply buffer, in characters. 128 is ELMduino's default; a 21D9 reply comes in
 // several CAN frames (with "0:", "1:" line markers before it's joined), so the
@@ -1395,13 +1543,13 @@ const uint16_t ELM_PAYLOAD_LEN = 128;
 #endif
 
 bool initElm() {
-  splash("Adapter found", "Starting OBD link (K-line init can take ~5 s)");
+  splash(OBD_LINK == OBD_LINK_WIRED ? "Wired OBD" : "Adapter found", "Starting OBD link (K-line init can take ~5 s)");
   esp_task_wdt_reset();   // adapter init can block ~60 s worst case
   // protocol '0' = auto. The '99 4Runner uses ISO 9141-2, which auto finds.
   // begin() allocates the reply buffer every time it's called, so it runs once;
   // reconnects only re-run the adapter setup.
   bool ok;
-  if (!elmStarted) { ok = elm.begin(SerialBT, false, 4000, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
+  if (!elmStarted) { ok = elm.begin(obdStream(), false, ELM_TIMEOUT_MS, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
   else             ok = elm.initializeELM('0');
   if (!ok) {
     splash("Adapter not responding", "Retrying...");
@@ -1443,6 +1591,8 @@ void resetReadings() {
   protoKnown = false;
   scanTried = false;            // re-ask which readings this truck supports
   extTrans = false;
+  canProto = false;
+  protoRetryAt = millis();
   extStep = 0;
   lastMafMs = 0;
   lastEcuOkMs = millis();       // key-off silence is counted from the (re)connect
@@ -1498,7 +1648,10 @@ void pickNextPid() {
     // Unsupported PIDs get retried every 30 s in case the ECU just wasn't ready
     if (!onTruck(id)) continue;   // the scan (or the profile) says this truck doesn't report it
     if (id == P_TRANS && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) continue;   // not yet: see PA_PROTO
-    if (rd[id].unsupported && millis() - rd[id].lastTryMs < 30000) continue;
+    // (A trans the byte check failed is N/A but still asked at the normal rate, so the
+    // next cold start gets its votes inside the cold window and can recover it.)
+    bool extFailedTrans = (id == P_TRANS && extCheckActive() && extLay == EXT_FAILED);
+    if (rd[id].unsupported && !extFailedTrans && millis() - rd[id].lastTryMs < 30000) continue;
     curPid = id;
     return;
   }
@@ -1560,9 +1713,17 @@ bool extTransStep(int8_t st) {
     if (st == ELM_SUCCESS) { elm.sendCommand("21D9"); extStep = 2; return true; }
     extGot = 0;
   } else if (extStep == 2) {                         // reply in: decode, then restore
-    extGot = (st == ELM_SUCCESS) ? decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extPan, extTc)
-           : (st == ELM_NO_DATA) ? -1 : 0;
-    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d\n", elm.payload, extGot);   // for checking the bytes on a new truck
+    // Both byte layouts are decoded; the self-check (trans_check.h) picks which one shows
+    extG[0] = extG[1] = (st == ELM_NO_DATA) ? -1 : 0;
+    if (st == ELM_SUCCESS) {
+      extG[0] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extP[0], extT[0]);
+#if TOYOTA_EXT_AUTO_CHECK
+      extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE - 1, TOYOTA_EXT_TC_BYTE - 1, extP[1], extT[1]);
+#endif
+    }
+    int a = (extLay == EXT_L1) ? 1 : 0;
+    extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
+    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d (layout %d)\n", elm.payload, extGot, a);   // for checking the bytes on a new truck
   } else {                                           // header restored: done
     if (st != ELM_SUCCESS) Serial.println("ATSH7DF got no OK");
     extStep = 0;
@@ -1573,10 +1734,69 @@ bool extTransStep(int8_t st) {
   return true;
 }
 
+void saveExtLayout() {
+  prefs.putUChar("extLay", extLay);
+  prefs.putUChar("extMiss", extMisses);
+}
+
+// Byte-layout self-check (trans_check.h), on each 21D9 reply. Only replies on a cold
+// soak count; after EXT_VOTES_NEEDED of them, the layout that matched the coolant at
+// least twice is kept. Fewer agreeing votes = no conclusion. One verdict per cold
+// start: it re-arms once the engine has warmed up (a dash on constant power may not
+// be switched off between drives).
+void extColdCheck() {
+  if (!rd[P_COOLANT].valid) return;
+  if (rd[P_COOLANT].value > EXT_COLD_MAX_C + 10) {
+    extColdDone = false;
+    memset(extVotes, 0, sizeof(extVotes));
+    return;
+  }
+  if (extColdDone || (extG[0] <= 0 && extG[1] <= 0) || !rd[P_IAT].valid) return;
+  uint32_t runMs = engineRunSince ? millis() - engineRunSince : 0;
+  if (!extIsColdSoak(rd[P_COOLANT].value, rd[P_IAT].value, runMs)) return;
+
+  int v = extColdVerdict(rd[P_COOLANT].value, extG[0] > 0, extP[0], extG[1] > 0, extP[1]);
+  extVotes[v == EXT_L0 ? 0 : v == EXT_L1 ? 1 : v == EXT_V_NONE ? 2 : 3]++;
+  int total = extVotes[0] + extVotes[1] + extVotes[2] + extVotes[3];
+  if (total < EXT_VOTES_NEEDED) return;
+  extColdDone = true;
+
+  int verdict = EXT_V_BOTH;                        // no conclusion unless two votes agree
+  if (extVotes[0] >= 2) verdict = EXT_L0;
+  else if (extVotes[1] >= 2) verdict = EXT_L1;
+  else if (extVotes[2] >= 2) verdict = EXT_V_NONE;
+  uint8_t was = extLay, wasMisses = extMisses;
+  extLay = extNextState(extLay, extMisses, verdict);
+  Serial.printf("Trans byte check (coolant %.0f C, intake %.0f C): votes L0 %d, L1 %d, none %d, both %d -> state %02X\n",
+                rd[P_COOLANT].value, rd[P_IAT].value, extVotes[0], extVotes[1], extVotes[2], extVotes[3], extLay);
+  if (extLay != was || extMisses != wasMisses) saveExtLayout();
+  if (extLay != was) {
+    int a = (extLay == EXT_L1) ? 1 : 0;            // this reply, in the layout now in use
+    extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
+    rd[P_TRANS].unsupported = rd[P_TRANS2].unsupported = false;
+    rd[P_TRANS].valid = rd[P_TRANS2].valid = false;    // nothing shown from the old layout
+    rd[P_TRANS].shownText = rd[P_TRANS2].shownText = "";
+    tripMaxTrans = NO_TEMP;                        // trip max and trend may hold old-layout values
+    tripCur.maxTrans = NO_TEMP;                    // and so may the TRIP page's hottest trans
+    breakPairs(P_TRANS);
+    trCount = 0; trendDir = 0; minsToHot = -1;
+    if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);   // labels: TRANS? -> TRANS
+  }
+}
+
+// Start the byte-layout check over (SCAN TRUCK on a dash that was already scanned:
+// it may be on another truck now)
+void resetExtLayout() {
+  if (!TOYOTA_EXT_AUTO_CHECK) return;
+  extLay = EXT_UNCHECKED; extMisses = 0; extColdDone = false;
+  memset(extVotes, 0, sizeof(extVotes));
+  saveExtLayout();
+}
+
 void pollStep() {
   if (!queryInFlight) {
     if (keyOffQuiet()) {                     // key-off probe: any ECU answer ends the quiet,
-      curPid = probeVoltsNext ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
+      curPid = probeVoltsNext && LINK_HAS_VBAT ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
       probeVoltsNext = !probeVoltsNext;
     }
     else pickNextPid();
@@ -1597,7 +1817,22 @@ void pollStep() {
 
   float v = 0;
   int got;
-  if (curPid == P_TRANS && extTrans) {
+  bool b4Check = (curPid == P_TRANS && extCheckActive() && !extTrans);   // 2003-04: B4, checked
+  if (curPid == P_TRANS && extCheckActive()) {
+    if (b4Check) {                                   // one candidate: the B4 reading itself
+      extG[0] = (st == ELM_SUCCESS) ? decodeReply(SPEC[P_TRANS].fmt, SPEC[P_TRANS].hdr, SPEC[P_TRANS].nBytes, elm.payload, extP[0])
+              : (st == ELM_NO_DATA) ? -1 : 0;
+      extG[1] = 0;
+    }
+    extColdCheck();
+  }
+  if (curPid == P_TRANS && extCheckActive() && extLay == EXT_FAILED) {
+    // The trans reading didn't read like the coolant on two cold starts: no number at
+    // all rather than a wrong one. Still asked, so a later cold start can recover it.
+    got = -2;
+    rd[P_TRANS].unsupported = rd[P_TRANS2].unsupported = true;
+    rd[P_TRANS].valid = rd[P_TRANS2].valid = false;
+  } else if (curPid == P_TRANS && extTrans) {
     got = extGot > 0 ? 1 : extGot;
     v = extPan;
     // The converter temp comes in the same reply. Display only: no published
@@ -1608,6 +1843,9 @@ void pollStep() {
     } else if (extGot == 1) {
       rd[P_TRANS2].unsupported = true;               // reply too short to hold it
     }
+  } else if (b4Check) {
+    got = extG[0];
+    v = extP[0];
   } else {
     got = (st == ELM_SUCCESS) ? decodeReply(SPEC[curPid].fmt, SPEC[curPid].hdr, SPEC[curPid].nBytes, elm.payload, v)
         : (st == ELM_NO_DATA) ? -1 : 0;
@@ -1637,6 +1875,7 @@ void pollStep() {
     if (got == -1 && fromEcu && ecuTalking && ++r.noData >= NO_DATA_LIMIT) {
       r.unsupported = true;
       r.valid = false;
+      if (curPid == P_RPM) engineRunSince = 0;     // no RPM = engine not known to be running
     }
   }
 
@@ -1686,10 +1925,38 @@ String replyHex(const char *payload) {
   return hex;
 }
 
-bool parseCodes(const char *payload, const char *frameId, String *out, int &count) {
+// On CAN (ISO 15765) the reply is "43 NN" then NN codes, 2 bytes each, so the
+// count byte must be skipped: "43 01 01 33" is P0133 and "43 00" is no codes. A
+// reply from two ECUs is two such groups. can=false keeps the ISO 9141 frames above.
+bool parseCodesCan(const String &hex, const char *frameId, String *out, int &count) {
+  bool found = false;
+  unsigned i = 0;
+  while (i + 4 <= hex.length()) {
+    if (hex.substring(i, i + 2) == frameId) {
+      unsigned n = hexByte(hex, i + 2);
+      i += 4;
+      if (i + 4 * n > hex.length()) return false;   // cut off: not a whole answer
+      found = true;
+      for (unsigned k = 0; k < n; k++, i += 4) {
+        uint8_t a = hexByte(hex, i), b = hexByte(hex, i + 2);
+        if ((a | b) == 0) continue;
+        String code = decodeDtc(a, b);
+        bool dup = false;
+        for (int d = 0; d < count; d++) if (out[d] == code) dup = true;
+        if (!dup && count < MAX_CODES) out[count++] = code;
+      }
+    } else {
+      i += 2;
+    }
+  }
+  return found;
+}
+
+bool parseCodes(const char *payload, const char *frameId, String *out, int &count, bool can = false) {
   String hex = replyHex(payload);
   count = 0;
   if (hex.substring(0, 2) == "7F") return false; // negative response: the ECU refused
+  if (can) return parseCodesCan(hex, frameId, out, count);
   bool frames = false;
   unsigned i = 0;
   while (i + 2 <= hex.length()) {
@@ -1723,9 +1990,12 @@ bool clearConfirmed(const char *payload) {
 bool readCodeList(const char *mode, const char *frameId, String *out, int &count) {
   esp_task_wdt_reset();
   if (elm.sendCommand_Blocking(mode) != ELM_SUCCESS) return false;
+  String reply = String(elm.payload);
+  if (!protoKnown) doProtoCheck();         // CAN and K-line code replies differ; the
+                                           // ECU just answered, so the adapter knows which
   String tmp[MAX_CODES];
   int n = 0;
-  if (!parseCodes(elm.payload, frameId, tmp, n)) return false;
+  if (!parseCodes(reply.c_str(), frameId, tmp, n, canProto)) return false;
   for (int i = 0; i < n; i++) out[i] = tmp[i];
   count = n;
   return true;
@@ -1831,6 +2101,7 @@ void drawMaintBadge() {
   if (ftFlag[0] || ftFlag[1])               { items[n] = "FUEL TRIM";   cols[n++] = C_WARN; }
   if (pendCount > 0)                        { items[n] = "PENDING CODE"; cols[n++] = C_WARN; }
   if (keyOnV != NO_TEMP && keyOnV < BATT_WEAK_V) { items[n] = "BATTERY WEAK"; cols[n++] = C_WARN; }
+  if (extCheckActive() && extLay == EXT_FAILED) { items[n] = "TRANS CHECK"; cols[n++] = C_WARN; }   // n stays <= 8: OIL is one item
   if (rd[P_TRANS].valid && minsToHot >= 0 && minsToHot <= 5) {
     items[n] = "TRANS " + String((int)roundf(cToDisplay(hotTarget))) + " ~" + String((int)ceilf(minsToHot)) + "MIN";
     cols[n++] = C_WARN;
@@ -1862,6 +2133,20 @@ void loadMaint() {
   if (prefs.getBytesLength("pidMask") == sizeof(pidMask)) {
     prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
     scanned = true;
+  }
+  size_t thLen = prefs.getBytesLength("thS");
+  if (THERMO_OK_MAX_C > THERMO_OK_C && thLen > 0 && thLen <= THERMO_LEARN_TRIPS) {
+    thCount = (uint8_t)prefs.getBytes("thS", thSamples, thLen);
+    uint8_t good = 0;                              // drop anything a sane trip couldn't give
+    for (uint8_t i = 0; i < thCount; i++) if (thermoGoodSample(thSamples[i], THERMO_OK_C)) thSamples[good++] = thSamples[i];
+    thCount = good;
+    thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
+  }
+  if (TOYOTA_EXT_AUTO_CHECK && TRANS_SOURCE == TRANS_TOYOTA_EXT) {
+    extLay = extSanitize(prefs.getUChar("extLay", EXT_UNCHECKED));
+    extMisses = prefs.getUChar("extMiss", 0);
+  } else {
+    extLay = EXT_L0;                               // check off: always the configured bytes
   }
   loadTripSum();
 }
@@ -1941,7 +2226,7 @@ void updateCoolantTrip(float v) {
     if (c > tripCur.maxCoolant) { tripCur.maxCoolant = c; tripDirty = true; }
   }
   prevCoolant = v;
-  if (thermo == TH_PENDING && tripMaxCoolant >= THERMO_OK_C) thermo = TH_OK;
+  if (thermo == TH_PENDING && tripMaxCoolant >= thOkC) thermo = TH_OK;
 }
 
 // Fuel trim watch: positive = ECU adding fuel (running lean), negative = taking it
@@ -1960,11 +2245,33 @@ void checkFuelTrim(int bank, float v) {
 // No coolant reading at all this trip means no verdict, not a false CHECK.
 void checkThermostatDeadline() {
   if (thermo == TH_PENDING && driveMs >= THERMO_DRIVE_MIN * 60000UL && tripMaxCoolant != NO_TEMP)
-    thermo = (tripMaxCoolant >= THERMO_OK_C) ? TH_OK : TH_CHECK;
+    thermo = (tripMaxCoolant >= thOkC) ? TH_OK : TH_CHECK;
+  thermoLearnTrip();
 }
 
-// Save odometer every 500 m and heat every 60 s while driving, and both whenever
-// the truck stops. Keying off mid-drive loses at most that much.
+// One learning sample per trip, taken at the same point the verdict is fixed: the max
+// coolant after THERMO_DRIVE_MIN of driving, if it passed the manual's threshold.
+// Once THERMO_LEARN_TRIPS are in, the learned threshold is fixed (until SCAN TRUCK).
+void thermoLearnTrip() {
+  if (THERMO_OK_MAX_C <= THERMO_OK_C || thSampled || thCount >= THERMO_LEARN_TRIPS) return;
+  if (driveMs < THERMO_DRIVE_MIN * 60000UL || tripMaxCoolant == NO_TEMP) return;
+  thSampled = true;
+  if (!thermoGoodSample(tripMaxCoolant, THERMO_OK_C)) return;
+  thSamples[thCount++] = (uint8_t)lroundf(tripMaxCoolant);
+  prefs.putBytes("thS", thSamples, thCount);
+  thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
+  Serial.printf("Thermostat sample %d/%d: %d C -> threshold %.0f C\n", thCount, THERMO_LEARN_TRIPS, thSamples[thCount - 1], thOkC);
+}
+
+// Forget the learned threshold (SCAN TRUCK on an already-scanned dash: maybe another truck)
+void resetThermoLearn() {
+  thCount = 0;
+  thOkC = THERMO_OK_C;
+  prefs.remove("thS");
+}
+
+// Save odometer every 500 m and heat every 60 s while driving. Keying off
+// mid-drive loses at most that much.
 bool stopSaved = false;            // this stop's save is done (cleared when moving again)
 
 // Saves at most once per stop (plus every 500 m and every minute of heat), so
@@ -2371,7 +2678,7 @@ void keypadTap(int x, int y) {
     if (x < kx || x >= kx + kw || y < ky || y >= ky + kh) continue;
 
     if (k < 10) {                                   // digit
-      if (kpEntry.length() < 6 && !(kpEntry.length() == 0 && k == 9)) {   // up to 999,999 km
+      if (kpEntry.length() < 6 && !(kpEntry.length() == 0 && k == 9)) {   // up to 999,999 km or miles
         kpEntry += KP_KEYS[k];
         drawKeypadEntry();
       }
@@ -2526,6 +2833,13 @@ bool isCan11(const char *dpn) {
   const char *p = dpn;
   if (*p == 'A' || *p == 'a') p++;
   return (p[0] == '6' || p[0] == '8') && p[1] == '\0';
+}
+
+// Any ISO 15765 CAN protocol (6-9: 11- or 29-bit, 500 or 250 kbaud)?
+bool isCanAny(const char *dpn) {
+  const char *p = dpn;
+  if (*p == 'A' || *p == 'a') p++;
+  return p[0] >= '6' && p[0] <= '9' && p[1] == '\0';
 }
 
 // Units. 1 mile = 1.609344 km exactly; F = C x 9/5 + 32.
@@ -2695,6 +3009,7 @@ String battText(uint16_t &c) {
 // The vehicle profile decides trans temp; FUEL_ECONOMY false turns MAF off.
 bool onTruck(PidId id) {
   if (id == P_COOLANT || id == P_RPM || id == P_SPEED) return true;
+  if (id == P_VOLTS && !LINK_HAS_VBAT) return false;   // wired board with no battery divider
   if (id == P_TRANS)  return TRANS_SOURCE != TRANS_NONE;
   if (id == P_TRANS2) return TRANS_SOURCE == TRANS_TOYOTA_EXT && (!protoKnown || extTrans);
   if (id == P_MAF || id == P_ECON || id == P_TRIPECON) {
@@ -2707,12 +3022,18 @@ bool onTruck(PidId id) {
 // Which protocol did the adapter find? Asked once per connection, after the ECU
 // first answers, so it's known (with the key off at connect, it isn't yet).
 // TRANS_TOYOTA_EXT trucks on 11-bit CAN use 21D9; anything else gets mode 01 PID B4.
+// Every profile asks once, because CAN trucks also format trouble codes differently.
 void doProtoCheck() {
   esp_task_wdt_reset();
   bool ok = elm.sendCommand_Blocking("ATDPN") == ELM_SUCCESS;
-  extTrans = ok && isCan11(elm.payload);
-  protoKnown = true;
-  Serial.printf("Protocol %s: trans temp via %s\n", ok ? elm.payload : "?", extTrans ? "21D9" : "01B4");
+  canProto = ok && isCanAny(elm.payload);
+  extTrans = TRANS_SOURCE == TRANS_TOYOTA_EXT && ok && isCan11(elm.payload);
+  const char *d = elm.payload;
+  if (*d == 'A' || *d == 'a') d++;
+  protoKnown = ok && isxdigit((unsigned char)d[0]) && d[0] != '0';   // "0"/"A0": not found yet, ask again later
+  if (!protoKnown) protoRetryAt = millis() + 10000;
+  Serial.printf("Protocol %s (%s): trans temp via %s\n", ok ? elm.payload : "?", canProto ? "CAN" : "not CAN",
+                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? "21D9" : "01B4");
   if (!extTrans) { rd[P_TRANS2].unsupported = true; rd[P_TRANS2].valid = false; }
 }
 
@@ -2732,6 +3053,13 @@ void doScan() {
     ok = true;
   }
   if (ok) {
+    // SCAN TRUCK tapped on an already-scanned dash: maybe another truck, so the trans
+    // byte check and the learned thermostat start over. Not on the automatic scan that
+    // now runs every connection (that would forget them at every key-on).
+    if (scanned && scanByUser) {
+      if (TRANS_SOURCE == TRANS_TOYOTA_EXT) resetExtLayout();
+      resetThermoLearn();
+    }
     bool changed = !scanned || memcmp(pidMask, m, sizeof(m)) != 0;
     memcpy(pidMask, m, sizeof(m));
     scanned = true;
@@ -2740,6 +3068,7 @@ void doScan() {
   } else {
     infoMsg = "Scan failed. Key ON? Try again.";
   }
+  scanByUser = false;
   if (page == PAGE_INFO) drawInfoPage(true);
   else if (page == PAGE_MAIN || page == PAGE_FUEL) drawPage(true);
 }
@@ -2838,6 +3167,7 @@ void infoTap(int x, int y) {
     shownBadge = "-";
   } else {
     pending = PA_SCAN;
+    scanByUser = true;
     infoMsg = "Scan starting...";
   }
   drawInfoPage(true);
@@ -3452,6 +3782,22 @@ void bootAnimation() {
                      ms ? frames * 1000.0f / ms : 0.0f);
 }
 
+#if HAVE_BOOT_VIDEO
+// Custom boot video (boot_video_data.h). Serial shows how long it took: about
+// 4.6 s means the board kept up with the video's frame rate.
+static uint32_t bootVideoMs() { return millis(); }
+static void bootVideoIdle() { esp_task_wdt_reset(); delay(1); }
+void bootVideo() {
+  gfx->fillScreen(0x0000);
+  uint32_t t0 = millis();
+  int frames = bootvid::play(BOOT_VIDEO, BOOT_VIDEO_BYTES, bootAnimPush, bootVideoMs, bootVideoIdle);
+  uint32_t ms = millis() - t0;
+  if (frames < 0) Serial.printf("Boot video skipped (%d)\n", frames);
+  else Serial.printf("Boot video: %d frames in %lu ms (%.1f fps)\n", frames, (unsigned long)ms,
+                     ms ? frames * 1000.0f / ms : 0.0f);
+}
+#endif
+
 // =====================================================================
 //  Setup / loop
 // =====================================================================
@@ -3486,12 +3832,14 @@ void setup() {
   ts.begin(touchSPI);
   ts.setRotation(DISPLAY_ROTATION);
 
+#if OBD_LINK == OBD_LINK_BT
   // Start Bluetooth Classic as master (we connect to the adapter)
   SerialBT.begin("4Runner-Dash", true);
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   SerialBT.setPin(OBD_BT_PIN, strlen(OBD_BT_PIN));
 #else
   SerialBT.setPin(OBD_BT_PIN);
+#endif
 #endif
 
   // Freeze protection: if loop() stops for WATCHDOG_S, the ESP32 restarts itself.
@@ -3512,7 +3860,11 @@ void setup() {
     splash("Restarted after a freeze", "Readings since then are fresh. Trip max was reset.");
     delay(3000);
   } else {
+#if HAVE_BOOT_VIDEO
+    bootVideo();                           // skipped after a freeze restart
+#else
     if (BOOT_ANIMATION) bootAnimation();   // skipped after a freeze restart
+#endif
     splash("Starting...", "");
   }
 }
@@ -3556,6 +3908,10 @@ void loop() {
 
   switch (conn) {
     case CS_BT_CONNECTING:
+#if OBD_LINK == OBD_LINK_WIRED
+      conn = CS_ELM_INIT; elmInitFails = 0;   // nothing to pair: straight to the OBD start-up
+      return;
+#else
       if (pickUntilMs) {                       // pick list up: wait for a tap
         if ((int32_t)(pickUntilMs - millis()) > 0) { pickStep(); return; }
         pickUntilMs = 0;
@@ -3566,10 +3922,13 @@ void loop() {
         if (connectBluetooth()) { conn = CS_ELM_INIT; elmInitFails = 0; }
       }
       return;
+#endif
 
     case CS_ELM_INIT:
       if (initElm()) {
+#if OBD_LINK == OBD_LINK_BT
         rememberAdapter(candidateAddr);        // it answered as an OBD adapter
+#endif
         resetReadings();
         conn = CS_RUNNING;
         nextPendingCheckMs = millis() + PENDING_FIRST_S * 1000UL;
@@ -3578,8 +3937,8 @@ void loop() {
       } else {
         delay(2000);
         // Not an OBD adapter (or not answering): after 3 tries, drop it and search again
-        if (!SerialBT.connected() || ++elmInitFails >= 3) {
-          SerialBT.disconnect();
+        if (!linkUp() || ++elmInitFails >= 3) {
+          linkDrop();
           conn = CS_BT_CONNECTING;
           lastConnAttempt = 0;
         }
@@ -3587,7 +3946,7 @@ void loop() {
       return;
 
     case CS_RUNNING:
-      if (!SerialBT.connected()) {
+      if (!linkUp()) {
         conn = CS_BT_CONNECTING;
         lastConnAttempt = 0;
         resetReadings();
@@ -3621,8 +3980,8 @@ void loop() {
     scanTried = true;
   }
 
-  // TRANS_TOYOTA_EXT: which protocol did the adapter find? (decides 21D9 or B4)
-  if (pending == PA_NONE && ecuSeen && TRANS_SOURCE == TRANS_TOYOTA_EXT && !protoKnown) pending = PA_PROTO;
+  // Which protocol did the adapter find? (code reply format; 21D9 or B4 on EXT trucks)
+  if (pending == PA_NONE && ecuSeen && !protoKnown && (int32_t)(millis() - protoRetryAt) >= 0) pending = PA_PROTO;
 
   // Background pending-code check (only once the ECU is answering)
   if (pending == PA_NONE && ecuSeen && (int32_t)(millis() - nextPendingCheckMs) >= 0) {

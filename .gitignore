@@ -19,3 +19,6 @@ FourRunnerDash/local_config.h
 # unslop-anything working files
 .unslop-anything/
 tools/stress/build/
+
+# Per-dash boot video (tools/bootvideo/render.py --install)
+FourRunnerDash/boot_video_data.h

@@ -51,6 +51,7 @@ The dash asks the truck which readings it supports. Anything the truck doesn't r
 | Tacoma '96–'98, or any manual | `#include "profiles/tacoma_1stgen_no_trans.h"` |
 | Lexus GX470 | `#include "profiles/gx470.h"` |
 | 4Runner 4th gen V8 | `#include "profiles/4runner_4thgen_v8.h"` |
+| 4Runner 4th gen V6 | `#include "profiles/4runner_4thgen_v6.h"` |
 | Land Cruiser 80, '96–'97 | `#include "profiles/landcruiser_80.h"` |
 
 3. The other settings in the template, all optional:
@@ -98,7 +99,7 @@ Follow the instructions that come with the case. Peel the protective film off th
 ### Is trans temp real on my truck?
 On a cold start trans temp should lag behind coolant. In traffic or towing it should climb on its own. If it always matches coolant, or shows N/A, your truck doesn't report it: switch to the `no_trans` profile for your truck so the big cards show coolant and volts.
 
-**GX470 / 4th-gen 4Runner V8:** this request hasn't been checked on these trucks yet. If you have Techstream or a ScanGauge, compare the TRANS (pan) and **T/C** (torque converter) readings with it. The serial monitor prints each `21D9 reply` for comparison. If the pan reading is well off, the notes by `TRANS_TOYOTA_EXT` in the sketch say what to try. Please open an issue with what you found.
+**GX470 / 4th-gen 4Runner V8:** this request hasn't been checked on these trucks yet. If you have Techstream or a ScanGauge, compare the TRANS (pan) and **T/C** (torque converter) readings with it. The serial monitor prints each `21D9 reply` for comparison. The card reads **TRANS?** until the first cold start, when the dash checks which bytes hold the pan temp; if neither choice fits, it shows N/A and a TRANS CHECK badge rather than a wrong number. If the pan reading is still well off, the notes by `TRANS_TOYOTA_EXT` in the sketch say what to try. Please open an issue with what you found.
 
 ## Troubleshooting
 

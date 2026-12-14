@@ -24,6 +24,18 @@ tools/stress/build.sh gx470
 tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
 ```
 
+### Wired build
+
+`wired` builds the dash with `OBD_LINK_WIRED`: its own K-line and CAN code (`FourRunnerDash/src/wired`) instead of Bluetooth, against fake trucks on the wire. K-line profiles get an ISO 9141-2 engine computer that checks the 5-baud wake-up timing, checksums and the 55 ms gap between requests. CAN profiles (TOYOTA_EXT) get an engine and a transmission computer with multi-frame (ISO-TP) replies. Both answer from the same truck model as the Bluetooth adapter, and every request that reaches the truck goes through the same read-only check.
+
+```bash
+tools/stress/run_all.sh quick wired
+tools/stress/build.sh gx470 wired
+tools/stress/build/stress_gx470_wired churn --cycles 100
+```
+
+For wired, the adapter's faults mean: unplugged / out of range = the OBD wires are disconnected, silent = the ECUs don't answer, slow = late replies (some past the protocol limits), fuzz = corrupt frames (flipped bits, lost checksums, junk, broken multi-frame replies, "response pending", other CAN traffic). `elmcrash` is Bluetooth-only. The fake board has the battery divider fitted (`WIRED_VBAT_PIN`), as the carrier board will.
+
 | Scenario | What it attacks |
 |---|---|
 | `drive --days N` | Daily driving and parking, walking through every units / LED / screen mode. Checks live readings, flash writes per hour and the odometer |
@@ -37,6 +49,8 @@ tools/stress/build/stress_gx470 fuzz --loops 2000000 --seed 3
 | `movetruck` | The dash moves from a 4-cyl (no bank 2) to a V6 and back without a restart. Regression test for the sticky PID scan: bank 2 fuel trims must show on the V6, and the saved answer is only rewritten when it changes |
 | `trip` | The TRIP page's summary: an engine and trans warning are counted, the hottest temps and the background code check fill in, the trip is saved at stops and warnings (not every second), it becomes the last trip after a power loss and after key-off with the dash still on, and a bad saved record is ignored. `trip OUTDIR` also saves PPMs of the page |
 | `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
+| `transcheck` | Trans self-check on TOYOTA_EXT profiles (build with `kwp` for a 2003–04 B4 truck): a cold start confirms the reading, switches to a truck using one byte earlier (21D9 only), fails to N/A + badge (no alarm) on a truck neither fits, recovers, survives a reboot, and a warm start decides nothing |
+| `thermolearn` | Learned thermostat threshold: manual value until 8 good trips, learned and capped at the range top, catches a truck stuck below its normal level, frozen after, failing trips aren't samples, never below the manual, a towing outlier doesn't move it, survives a reboot. Profiles without `THERMO_OK_MAX_C`: unchanged plain check |
 | `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
 
 Common options: `--seed N`, `--start-ms N` (the clock at power-on), `--log FILE` (the dash's serial output).

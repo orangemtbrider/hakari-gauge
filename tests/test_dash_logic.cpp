@@ -28,6 +28,20 @@ int main(){
   check("C/B/U codes", "43412381240000", "43", "C0123,B0124");
   check("short last frame, whole codes", "430171", "43", "P0171");
   check("duplicate removed", "4301710171000043017100000000", "43", "P0171");
+  // --- CAN (ISO 15765) code replies carry a count byte after 43/47 (GX470, 4th-gen V8)
+  { auto canCheck = [&](const char*name,const char*payload,const char*id,const char*expect,bool wantOk){
+      String out[MAX_CODES]; int n=0; bool ok=parseCodes(payload,id,out,n,true);
+      std::string got; for(int i=0;i<n;i++){ if(i) got+=","; got+=out[i].s; }
+      bool pass = ok==wantOk && (!ok || got==expect); if(!pass) fails++;
+      printf("%s CAN %-30s ok=%d got [%s] want [%s]\n", pass?"PASS":"FAIL", name, ok, got.c_str(), expect); };
+    canCheck("one code", "43010133", "43", "P0133", true);
+    canCheck("no codes", "4300", "43", "", true);
+    canCheck("three codes (multi-frame)", "4303030101330300", "43", "P0301,P0133,P0300", true);
+    canCheck("two ECUs", "43010171" "43010420", "43", "P0171,P0420", true);
+    canCheck("pending", "47010440", "47", "P0440", true);
+    canCheck("cut off", "430201", "43", "", false);
+    canCheck("refused", "7F0311", "43", "", false);
+    }
   // --- maskHasPid: real-style 0100 reply bytes BE 3E B8 11
   { uint32_t m[3] = { 0xBE3EB811u, 0, 0 };
     struct { uint8_t pid; bool want; } c[] = { {0x01,true},{0x02,false},{0x04,true},{0x05,true},{0x0C,true},
@@ -178,6 +192,10 @@ int main(){
       if (fabsf(raw / 256.0f - 40 - pan) > 1.0f) near = false; }
     if(!ok) fails++; printf("%s 21D9 decode = Torque F formula in C (0-160 C)\n", ok?"PASS":"FAIL");
     if(!near) fails++; printf("%s 21D9 /256 - 40 variant within 1 C of it\n", near?"PASS":"FAIL"); }
+  // --- isCanAny: any ISO 15765 protocol
+  { struct { const char *p; bool want; } c[] = { {"A6",true},{"7",true},{"A9",true},{"8",true},{"A3",false},{"5",false},{"0",false},{"A",false},{"66",false} };
+    for (auto &k : c) { bool got = isCanAny(k.p); if (got != k.want) fails++;
+      printf("%s isCanAny [%s] got %d want %d\n", got==k.want?"PASS":"FAIL", k.p, got, k.want); } }
   // --- isCan11: ATDPN replies
   { struct { const char *p; bool want; } c[] = { {"A6",true},{"6",true},{"A8",true},{"8",true},{"A3",false},{"3",false},
       {"A7",false},{"5",false},{"",false},{"A",false},{"61",false},{"?",false} };

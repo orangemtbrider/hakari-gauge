@@ -18,9 +18,23 @@ grep -E '^(float cToF|float kmToMi|long metresToUnits|long kmToUnits|const float
 for f in '^String decodeDtc' '^uint8_t hexByte' '^String replyHex' '^bool parseCodes' '^bool clearConfirmed' \
          '^bool maskHasPid' '^bool hexAfter' '^bool parseVolts' '^int decodeReply' '^float slopePerMin' '^bool newPress' '^String nearbyLine' '^bool isObdName' '^int pickRowAt' \
          '^uint16_t blend565' '^const SGlyph \*glyphFor' '^int smoothWidth' '^void rainbowRGB' \
-         '^int decodeToyotaExt' '^bool isCan11'; do
+         '^int decodeToyotaExt' '^bool isCan11' '^bool isCanAny'; do
   awk "/$f/,/^}/" "$SKETCH" >> "$BUILD/fns.inc"
 done
 cp "$HERE/test_dash_logic.cpp" "$HERE/../FourRunnerDash/font_smooth.h" "$BUILD/"
 c++ -std=c++17 -Wall -o "$BUILD/test" "$BUILD/test_dash_logic.cpp"
 "$BUILD/test"
+
+# Wired link: allowlist, refusals, AT replies. Every hex request string in the sketch
+# (quoted, starting 01-0F or 20-2F: OBD modes and Toyota's 21) must pass the allowlist.
+W="$HERE/../FourRunnerDash/src/wired"
+grep -oE '"(0[1-9A-F]|2[0-9A-F])[0-9A-F]{0,12}"' "$SKETCH" | sort -u | sed 's/$/,/' > "$BUILD/dash_requests.inc"
+c++ -std=c++17 -Wall -DHAKARI_HOST -I "$HERE/../tools/stress/stubs" -I "$W" -I "$BUILD" \
+  -o "$BUILD/test_wired" "$HERE/test_wired.cpp" "$W/kline.cpp" "$W/can_isotp.cpp" "$W/wired_elm.cpp"
+"$BUILD/test_wired"
+
+# Trans byte-layout self-check and the learned thermostat threshold
+for t in trans_check thermo_learn; do
+  c++ -std=c++17 -Wall -I "$HERE/../FourRunnerDash" -o "$BUILD/test_$t" "$HERE/../tools/test/${t}_test.cpp"
+  "$BUILD/test_$t"
+done

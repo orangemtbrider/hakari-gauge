@@ -70,6 +70,6 @@ Want a different look? `theme.h` holds the colours and styles, and on a Mac `too
 
 ## Credits
 
-Uses [ELMduino](https://github.com/PowerBroker2/ELMduino) (a copy of 3.4.1 with two crash fixes is in `FourRunnerDash/src/ELMduino`, MIT licence), [GFX Library for Arduino](https://github.com/moononournation/Arduino_GFX) and [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen). The trans temp code comes from the ScanGauge X-Gauge community. The smooth font is built from [Barlow Condensed](https://github.com/jpt/barlow) (SIL Open Font License 1.1, see `licenses/`).
+Uses [ELMduino](https://github.com/PowerBroker2/ELMduino) (a copy of 3.4.1 with two crash fixes is in `FourRunnerDash/src/ELMduino`, MIT licence), [GFX Library for Arduino](https://github.com/moononournation/Arduino_GFX) and [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen). The trans temp code comes from the ScanGauge X-Gauge community. The smooth font is built from [Barlow Condensed](https://github.com/jpt/barlow) (SIL Open Font License 1.1, see `licenses/`). Boot videos use [Montserrat](https://github.com/JulietaUla/Montserrat) (same licence).
 
 Code is MIT licensed. "Toyota", "4Runner", "Tacoma", "Land Cruiser", "Lexus" and "GX" are trademarks of Toyota Motor Corporation, used here only to say which vehicles this works with.
