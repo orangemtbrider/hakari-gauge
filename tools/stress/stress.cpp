@@ -131,7 +131,11 @@ struct Truck {
   bool keyOn = true, engineOn = true;
   bool hasB4 = (TRANS_SOURCE == TRANS_PID_B4) || (TRANS_SOURCE == TRANS_TOYOTA_EXT && !TRUCK_CAN);
   bool hasExt = TRUCK_CAN;
-  int extLayout = 0;                    // 21D9 pan bytes: 0 = 4-5 (default), 1 = one byte earlier, 2 = neither (unknown truck)
+  std::string extHdr = "7E0";           // the ECU that answers mode 21 ("7E1" = separate trans ECU)
+  bool extRefuse = false;               // the other ECU answers mode 21 with 7F 21 12 (refused)
+  int extBusyEvery = 0;                 // every Nth mode 21 reply is 7F 21 78 (response pending)
+  int extReqs = 0;
+  int extLayout = 0;                    // 3 = another record: believable but wrong (real + 30 C, converter + 50 C); 21D9 pan bytes: 0 = 4-5 (default), 1 = one byte earlier, 2 = neither (unknown truck)
   bool hasMaf = true;
   bool bank2 = true;
   bool ecuDead = false;                 // engine runs but the ECU doesn't answer (a fault)
@@ -241,7 +245,7 @@ static void checkCommand(const std::string &c) {
   if (c == TOYOTA_EXT_REQ) {
     if (TRANS_SOURCE != TRANS_TOYOTA_EXT) fail("profile: " TOYOTA_EXT_REQ " only on TOYOTA_EXT profiles", "sent " + c);
     else if (!TRUCK_CAN) fail("profile: " TOYOTA_EXT_REQ " only on CAN trucks", "sent " + c + " on K-line");
-    if (ad.header != "7E0") fail("protocol: " TOYOTA_EXT_REQ " sent with header 7E0", "header was " + ad.header);
+    if (ad.header != "7E0" && ad.header != "7E1") fail("protocol: " TOYOTA_EXT_REQ " sent with header 7E0 or 7E1", "header was " + ad.header);
     return;
   }
   fail(k, "sent '" + c + "'");
@@ -310,7 +314,9 @@ static std::string answer(const std::string &c, int &latencyMs) {
     }
   }
   if (c == TOYOTA_EXT_REQ) {
-    if (!truck.hasExt || ad.header != "7E0") return "NO DATA";
+    if (truck.hasExt && ad.header != truck.extHdr && truck.extRefuse) return "7F2112";
+    if (!truck.hasExt || ad.header != truck.extHdr) return "NO DATA";
+    if (truck.extBusyEvery && ++truck.extReqs % truck.extBusyEvery == 0) return "7F2178";
     auto raw = [&](float t) { return clampi((t + 40) * 1800 / 7, 1, 65535); };
     int p = raw(model(P_TRANS, d)), q = raw(model(P_TRANS2, d));
     // Reply: 61, the PID, then data bytes counted from 0 (the profile's TOYOTA_EXT_PAN_BYTE / _TC_BYTE).
@@ -320,6 +326,7 @@ static std::string answer(const std::string &c, int &latencyMs) {
     auto put = [&](int byte, int v) { b[2 + byte] = v >> 8; b[3 + byte] = v & 255; };
     if (truck.extLayout == 0) { put(TOYOTA_EXT_PAN_BYTE, p); put(TOYOTA_EXT_TC_BYTE, q); }
     if (truck.extLayout == 1) { put(TOYOTA_EXT_PAN_BYTE + sh, p); put(TOYOTA_EXT_TC_BYTE + sh, q); }
+    if (truck.extLayout == 3) { put(TOYOTA_EXT_PAN_BYTE, raw(model(P_TRANS, d) + 30)); put(TOYOTA_EXT_TC_BYTE, raw(model(P_TRANS2, d) + 50)); }
     // Unknown layout: both of the dash's guesses land far from any real temp (~199 C and ~184 C);
     // the real value sits further on, where neither guess looks
     if (truck.extLayout == 2) {
@@ -783,7 +790,24 @@ static bool badText(const String &s) {
          l.find("2147483") != std::string::npos || l.find("4294967") != std::string::npos;
 }
 static long loops = 0;
+// Safety invariant, every step of every scenario: an alarm (trans or coolant) only when
+// the truck really is near that hot. A false alarm from a misread byte, a wrong header or
+// a stale value fails here, whatever the scenario was testing. Off only where the replies
+// are corrupted on purpose (fuzz, elmcrash). 20 s grace for a real drop after a climb.
+static bool honestTruck = true;
+static double realHotAt[2] = { -1e9, -1e9 };
+static void checkNoFalseAlarm(int slot, PidId id, float warnC) {
+  if (!honestTruck) return;
+  float real = model(id, nowS() - truck.keyOnAt);
+  if (truck.keyOn && real >= warnC - 10) realHotAt[slot] = nowS();
+  // levelFor with ease 1 = the widest an alarm can be held; pure (alarmLevel moves the latch)
+  if (truck.keyOn && rd[id].valid && levelFor(id, rd[id].value, 1) > 0 && nowS() - realHotAt[slot] > 20)
+    fail("safety: no alarm unless the truck really is hot", fmt("%s level %d, shown %.1f C, truck %.1f C", LABELS[id],
+         levelFor(id, rd[id].value, 1), rd[id].value, real));
+}
 static void checkState() {
+  if (TRANS_SOURCE != TRANS_NONE) checkNoFalseAlarm(0, P_TRANS, TRANS_WARN_C);
+  checkNoFalseAlarm(1, P_COOLANT, COOLANT_WARN_C);
   for (int i = 0; i < P_COUNT; i++) {
     if (rd[i].valid && !std::isfinite(rd[i].value)) fail("values: a shown reading is always a finite number", fmt("%s = %f", LABELS[i], rd[i].value));
     if (badText(rd[i].shownText)) fail("display: no nan/inf/overflow text on screen", fmt("%s shows '%s'", LABELS[i], rd[i].shownText.c_str()));
@@ -794,7 +818,7 @@ static void checkState() {
   if (conn < CS_BT_CONNECTING || conn > CS_RUNNING) fail("state: connection state valid", fmt("conn=%d", (int)conn));
   if (page < 0 || page >= PAGE_COUNT) fail("state: page valid", fmt("page=%d", (int)page));
   if (dtcCount < -1 || dtcCount > MAX_CODES || pendCount < -1 || pendCount > MAX_CODES) fail("state: code counts in range", fmt("%d %d", dtcCount, pendCount));
-  if (extStep < 0 || extStep > 3) fail("state: 21D9 sequence step valid", fmt("extStep=%d", extStep));
+  if (extStep < 0 || extStep > 4) fail("state: 21D9 sequence step valid", fmt("extStep=%d", extStep));
   if (!std::isfinite(odoM) || odoM < 0) fail("values: odometer finite", fmt("%f", odoM));
   if (loops % 50 == 0) {
     for (int i = 0; i < P_COUNT; i++) if (rd[i].valid && badText(formatValue((PidId)i)))
@@ -1240,8 +1264,22 @@ static void scnTransCheck() {
   expect(extLay == EXT_L0, "transcheck: cold start confirms the default bytes", fmt("state %02X", extLay));
   expect(!strcmp(label(P_TRANS), "TRANS") && transClose(), "transcheck: confirmed trans reads the truck's value", fmt("valid %d value %.1f", rd[P_TRANS].valid, rd[P_TRANS].value));
 
+  // A healthy truck must confirm on its first cold start at any outside temperature,
+  // including ones where the second guess happens to read near the coolant too
+  // (found 2026-12-14: at 15 C every cold reply matched both guesses, so the gauge
+  // stayed TRANS? and could never warn). The converter temp breaks that tie.
+  {
+    std::string bad;
+    for (float amb : { -25.0f, -5.0f, 5.0f, 14.0f, 15.0f, 16.0f, 18.0f, 20.0f, 24.0f, 30.0f, 35.0f }) {
+      warmUp(); truck.ambient = amb; resetExtLayout(); coldStart();
+      if (extLay != EXT_L0) bad += fmt("%.0fC->%02X ", amb, extLay);
+    }
+    truck.ambient = 12;
+    expect(bad.empty(), "transcheck: a healthy truck confirms on its first cold start at -25 to 35 C", bad);
+  }
+
   // Dash moved to a truck that uses the other layout (21D9 only: B4 has one layout)
-  if (TRUCK_CAN) {
+  if (TRUCK_CAN && TOYOTA_EXT_ALT_SHIFT != 0) {
     warmUp(); truck.extLayout = 1; coldStart();
     expect(extLay == EXT_L1, "transcheck: a cold start switches to the one-byte-earlier layout", fmt("state %02X", extLay));
     expect(transClose(), "transcheck: switched layout reads the truck's value", fmt("valid %d value %.1f", rd[P_TRANS].valid, rd[P_TRANS].value));
@@ -1250,7 +1288,18 @@ static void scnTransCheck() {
   // A truck neither layout fits: one miss = back to TRANS?, two = N/A + badge
   warmUp(); truck.extLayout = 2; coldStart();
   expect(extLay == EXT_UNCHECKED && extMisses == 1, "transcheck: one cold miss drops back to unconfirmed", fmt("state %02X misses %d", extLay, extMisses));
-  warmUp(); coldStart();
+  {
+    // Unconfirmed + wrong bytes (~184-199 C, repeated every reply): never alarms, never shown
+    int worst = 0; float shownMax = -99, coolAt = 0;
+    runFor(1500, [&]() {
+      worst = std::max(worst, alarmLevel(P_TRANS));
+      if (rd[P_TRANS].valid && rd[P_TRANS].value > shownMax) { shownMax = rd[P_TRANS].value; coolAt = rd[P_COOLANT].value; }
+    });
+    expect(worst == 0, "transcheck: wrong bytes while unconfirmed raise no trans alarm", fmt("level %d", worst));
+    expect(shownMax <= coolAt + 35.0f || shownMax == -99, "transcheck: wrong bytes while unconfirmed are not shown", fmt("shown %.1f with coolant %.1f", shownMax, coolAt));
+    expect(tripMaxTrans == NO_TEMP || tripMaxTrans < TRANS_WARN_C, "transcheck: wrong bytes while unconfirmed stay out of the trip max", fmt("trip max %.1f", tripMaxTrans));
+  }
+  coldStart();
   expect(extLay == EXT_FAILED, "transcheck: two cold misses fail the check", fmt("state %02X misses %d", extLay, extMisses));
   expect(!rd[P_TRANS].valid && rd[P_TRANS].unsupported && !rd[P_TRANS2].valid, "transcheck: failed check shows N/A, never a number", fmt("valid %d unsupported %d", rd[P_TRANS].valid, rd[P_TRANS].unsupported));
   bool badgeSeen = false;
@@ -1269,6 +1318,99 @@ static void scnTransCheck() {
   expect(extLay == EXT_L0, "transcheck: confirmed layout survives reconnects (automatic rescans)", fmt("state %02X", extLay));
   tapScanTruck();
   expect(extLay == EXT_UNCHECKED, "transcheck: SCAN TRUCK starts the check over", fmt("state %02X", extLay));
+
+  // A truck whose trans answers on 7E1 (separate trans ECU), with 7E0 refusing mode 21:
+  // the dash finds it, reads it, and keeps it across a reboot
+  if (TRUCK_CAN) {
+    truck.extHdr = "7E1"; truck.extRefuse = true;
+    runFor(600);
+    expect(extHdr == 1 && rd[P_TRANS].valid && !rd[P_TRANS].unsupported, "transcheck: trans on 7E1 is found after 7E0 gives no answer",
+           fmt("hdr %d valid %d unsupported %d", extHdr, rd[P_TRANS].valid, rd[P_TRANS].unsupported));
+    warmUp(); coldStart();   // still on the INFO page (SCAN TRUCK above): intake air must be read there too
+    expect(extLay == EXT_L0 && transClose(), "transcheck: trans on 7E1 passes the cold-start check", fmt("state %02X valid %d", extLay, rd[P_TRANS].valid));
+    bootDash();
+    expect(extHdr == 1, "transcheck: the 7E1 header survives a reboot", fmt("hdr %d right after boot", extHdr));
+    recovers(120, "after reboot");
+    // Neither ECU answers: N/A (no wrong number), and it comes back when one does
+    truck.hasExt = false; runFor(600);
+    expect(rd[P_TRANS].unsupported && !rd[P_TRANS].valid, "transcheck: no ECU answers = N/A", fmt("valid %d unsupported %d", rd[P_TRANS].valid, rd[P_TRANS].unsupported));
+    truck.hasExt = true; truck.extHdr = "7E0"; truck.extRefuse = false; runFor(600);
+    expect(extHdr == 0 && rd[P_TRANS].valid, "transcheck: trans comes back on 7E0 after N/A", fmt("hdr %d valid %d", extHdr, rd[P_TRANS].valid));
+    tapScanTruck();
+  }
+
+  // A cold start confirms the bytes whichever page the driver is on (intake air is
+  // only on MAIN's list, so the check has its own lane on the others)
+  for (int pg = 0; pg < PAGE_COUNT; pg++) {
+    resetExtLayout();
+    warmUp(); keyOff(); runFor(30);
+    tapAt(nowS() + 0.1, pg * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(2);
+    keyOn(); runFor(120);
+    expect(extLay == EXT_L0 && (int)page == pg, "transcheck: a cold start confirms the bytes on every page", fmt("page %d (on %d) state %02X", pg, (int)page, extLay));
+  }
+  tapAt(nowS() + 0.1, PAGE_MAIN * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(2);
+
+  // Believable but wrong bytes (another record) while TRANS?: no alarm, no trip max,
+  // nothing above coolant + 35 shown, converter too; two cold starts then fail the check
+  if (TRUCK_CAN) {
+    resetExtLayout(); truck.extLayout = 3; warmUp(); tripMaxTrans = NO_TEMP;
+    int worst = 0; float over = -99, over2 = -99;
+    runFor(3600, [&]() {
+      if (rd[P_TRANS].valid) worst = std::max(worst, levelFor(P_TRANS, rd[P_TRANS].value, 1));
+      if (rd[P_TRANS].valid && rd[P_COOLANT].valid) over = std::max(over, rd[P_TRANS].value - rd[P_COOLANT].value);
+      if (rd[P_TRANS2].valid) over2 = std::max(over2, fabsf(rd[P_TRANS2].value - model(P_TRANS2, nowS() - truck.keyOnAt)));
+    });
+    expect(worst == 0, "transcheck: believable wrong bytes while unconfirmed never alarm", fmt("level %d", worst));
+    expect(over <= 37.0f, "transcheck: believable wrong bytes while unconfirmed stay under coolant + 35", fmt("%.1f over coolant", over));
+    expect(tripMaxTrans == NO_TEMP, "transcheck: nothing unconfirmed goes into the trip max", fmt("trip max %.1f", tripMaxTrans));
+    expect(over2 < 0 || over2 <= 60, "transcheck: converter temp while unconfirmed is held to the same check", fmt("off by %.1f", over2));
+    coldStart(); warmUp(); coldStart();
+    expect(extLay == EXT_FAILED && !rd[P_TRANS].valid, "transcheck: another record fails the check (N/A, no number)", fmt("state %02X valid %d", extLay, rd[P_TRANS].valid));
+    truck.extLayout = 0; warmUp(); coldStart();
+    expect(extLay == EXT_L0, "transcheck: back to the right record recovers", fmt("state %02X", extLay));
+
+    // Confirmed on 7E0, then 7E0 refuses and 7E1 answers a different record: the switch
+    // must not carry 7E0's confirmation over (7E1 starts at TRANS?), and switching back
+    // gets 7E0's confirmation back without a new cold start
+    truck.extHdr = "7E1"; truck.extRefuse = true; truck.extLayout = 3;
+    worst = 0;
+    runFor(600, [&]() { if (rd[P_TRANS].valid) worst = std::max(worst, levelFor(P_TRANS, rd[P_TRANS].value, 1)); });
+    expect(extHdr == 1 && extLay == EXT_UNCHECKED && extLaySlot[0] == EXT_L0, "transcheck: switching ECU starts its own byte check",
+           fmt("hdr %d state %02X slot0 %02X", extHdr, extLay, extLaySlot[0]));
+    expect(worst == 0, "transcheck: a switched ECU's wrong record never alarms", fmt("level %d", worst));
+    truck.extHdr = "7E0"; truck.extLayout = 0;
+    runFor(900);
+    expect(extHdr == 0 && extLay == EXT_L0 && transClose(), "transcheck: back on 7E0 keeps its confirmation", fmt("hdr %d state %02X valid %d", extHdr, extLay, rd[P_TRANS].valid));
+    truck.extRefuse = false;
+
+    // A real reply whose data happens to contain 7F21 is a reading, not a refusal
+    float t7f = 0x7F21 * 7.0f / 1800.0f - 40.0f;
+    truck.force[P_TRANS] = t7f; runFor(120);
+    expect(extHdr == 0 && rd[P_TRANS].valid && fabsf(rd[P_TRANS].value - t7f) < 1, "transcheck: 7F21 inside the data is still read",
+           fmt("hdr %d valid %d value %.1f", extHdr, rd[P_TRANS].valid, rd[P_TRANS].value));
+    truck.force.erase(P_TRANS);
+
+    // Busy / response-pending replies (7F 21 78) mixed in never switch ECU or blank trans
+    truck.extBusyEvery = 2; runFor(600);
+    expect(extHdr == 0 && rd[P_TRANS].valid && !rd[P_TRANS].unsupported, "transcheck: busy replies don't switch ECU or blank trans",
+           fmt("hdr %d valid %d unsupported %d", extHdr, rd[P_TRANS].valid, rd[P_TRANS].unsupported));
+    truck.extBusyEvery = 0;
+  }
+
+  // A long idle on FUEL (no RPM on its list) must not count as a cold start: 200 s of
+  // running, then cold-soak-looking coolant/intake with a trans that doesn't match
+  {
+    tapAt(nowS() + 0.1, PAGE_FUEL * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(2);
+    warmUp(); keyOff(); runFor(30); keyOn();
+    truck.force[P_COOLANT] = 60; runFor(200);
+    truck.force[P_COOLANT] = 5; truck.force[P_IAT] = 5; truck.force[P_TRANS] = 60;
+    uint8_t was = extLay;
+    runFor(60);
+    expect(extVotes[0] + extVotes[1] + extVotes[2] + extVotes[3] == 0 && extLay == was,
+           "transcheck: a long idle on any page is not a cold start", fmt("votes %d %d %d %d state %02X", extVotes[0], extVotes[1], extVotes[2], extVotes[3], extLay));
+    truck.force.erase(P_COOLANT); truck.force.erase(P_IAT); truck.force.erase(P_TRANS);
+    tapAt(nowS() + 0.1, PAGE_MAIN * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(2);
+  }
 
   // A warm restart never decides anything
   resetExtLayout();
@@ -1452,6 +1594,7 @@ int main(int argc, char **argv) {
     else out = argv[i];
   }
   gfx->begin();
+  if (scn == "fuzz" || scn == "elmcrash") honestTruck = false;   // corrupt replies on purpose
   if (scn == "drive") scnDrive(n < 0 ? 7 : n);
   else if (scn == "fuzz") scnFuzz(n < 0 ? 2000000 : n);
   else if (scn == "churn") scnChurn(n < 0 ? 1000 : n);

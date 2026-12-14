@@ -65,6 +65,24 @@ inline int extColdVerdict(float coolant, bool ok0, float pan0, bool ok1, float p
   return EXT_V_NONE;
 }
 
+// Both pan guesses read like the coolant (the byte before the real record can happen to
+// decode near the outside temperature, and the shifted guess then matches on every cold
+// start at that temperature). Break the tie with the converter temp: on a cold soak the
+// real record's converter reads near the coolant too, while the shifted guess's converter
+// is half of the pan reading and half of the converter's, which wanders far away.
+// Only a tie is changed: one layout's converter must match and the other's must not.
+// tcOk0/tcOk1 = that layout decoded a converter temp (decodeToyotaExt returned 2).
+inline int extColdVerdictTc(float coolant, bool ok0, float pan0, bool tcOk0, float tc0,
+                            bool ok1, float pan1, bool tcOk1, float tc1) {
+  int v = extColdVerdict(coolant, ok0, pan0, ok1, pan1);
+  if (v != EXT_V_BOTH) return v;
+  bool c0 = tcOk0 && !isnan(tc0) && fabsf(tc0 - coolant) <= EXT_MATCH_C;
+  bool c1 = tcOk1 && !isnan(tc1) && fabsf(tc1 - coolant) <= EXT_MATCH_C;
+  if (c0 && !c1) return EXT_L0;
+  if (c1 && !c0) return EXT_L1;
+  return EXT_V_BOTH;
+}
+
 // The next saved state after a verdict. misses = cold starts in a row with no match.
 // A match always wins (also out of FAILED, or switching layouts if the dash moved
 // to another truck). A miss on a confirmed layout drops back to UNCHECKED first, so
@@ -76,6 +94,22 @@ inline uint8_t extNextState(uint8_t state, uint8_t &misses, int verdict) {
   if (misses >= EXT_FAIL_AFTER) return EXT_FAILED;
   return (state == EXT_FAILED) ? EXT_FAILED : EXT_UNCHECKED;
 }
+
+// While the byte layout is unconfirmed (TRANS?), a pan reading is shown only if it is a
+// believable trans temp: inside lo..hi, and at most EXT_UNCONF_OVER_C above the coolant
+// (no coolant reading: below the warning level). A wrong byte then can't raise a trans
+// alarm before the first cold start confirms the layout. Low readings always pass:
+// the trans warms up slower than the coolant, and low never alarms.
+#define EXT_UNCONF_OVER_C 35.0f
+inline bool extUnconfPlausible(float v, float lo, float hi, bool coolantOk, float coolant, float warnC) {
+  if (isnan(v) || v < lo || v > hi) return false;
+  return coolantOk ? v <= coolant + EXT_UNCONF_OVER_C : v < warnC;
+}
+
+// Even on a confirmed layout, a trans more than this above the coolant can't be real (a
+// gauge moved to another truck, or a different record): not shown, so it can't alarm.
+// Towing hard runs ~30-60 C over; 80 leaves room for a real overheat to stay red.
+#define EXT_CONF_OVER_C 80.0f
 
 // Anything read back from flash that isn't a known state counts as unchecked.
 inline uint8_t extSanitize(uint8_t s) {

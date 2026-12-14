@@ -24,8 +24,9 @@
 //    tacomaworld.com/threads/transmission-fluid-temperature-pids-for-torque-pro-and-now-apple.513531/
 //  - So: pan = bytes A,B (0), converter = bytes C,D (2), the 21D9 formula.
 // The cold-start self-check (trans_check.h) still guards it: TRANS? until a cold start
-// shows the reading tracking the coolant, N/A + TRANS CHECK if it never does. Its second
-// guess here is one byte LATER (B,C), which no source suggests: it can only lose.
+// shows the reading tracking the coolant, N/A + TRANS CHECK if it never does. No second
+// guess (ALT_SHIFT 0): no source suggests another layout, and a shifted guess reads random
+// bytes that could, now and then, win a cold start by chance.
 // The dash prints every 2182 reply on the serial monitor for checking a new truck.
 #ifndef HEADER_TITLE
 #define HEADER_TITLE   "GX460"       // top left of the screen, up to 11 characters
@@ -43,7 +44,7 @@
 #define TOYOTA_EXT_TC_BYTE  2        // C
 #endif
 #ifndef TOYOTA_EXT_ALT_SHIFT
-#define TOYOTA_EXT_ALT_SHIFT 1
+#define TOYOTA_EXT_ALT_SHIFT 0
 #endif
 #ifndef HERO_LAYOUT
 #define HERO_LAYOUT    HERO_TRANS_COOLANT
@@ -51,9 +52,9 @@
 #ifndef OIL_INTERVAL_KM
 #define OIL_INTERVAL_KM 5000         // Alex's default, not a Lexus figure: set per owner
 #endif
-// Thermostat check: 1UR-FE opening temperature NOT looked up yet; the 2UZ-FE/1GR-FE
-// figures (80-84 C) are used as a placeholder, with the learned threshold (thermo_learn.h)
-// adapting to this truck's warm level after 8 normal trips. Confirm from the 1UR-FE manual.
+// Thermostat check: 1UR-FE thermostat opens at 80-84 C (176-183 F), fully open (10 mm
+// lift) by 95 C, per the 2010 GX 460 factory manual (Cooling System > Thermostat >
+// Testing and Inspection). The learned threshold (thermo_learn.h) still adapts within it.
 #ifndef THERMO_OK_C
 #define THERMO_OK_C    80
 #endif

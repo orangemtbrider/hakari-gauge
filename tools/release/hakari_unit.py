@@ -154,6 +154,15 @@ def _sha(path):
             h.update(b)
     return h.hexdigest()
 
+def _fingerprint(order, sketch):
+    """tools/release/fingerprint.sh for the checkout the sketch is in."""
+    tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fingerprint.sh")
+    r = subprocess.run([tool, order], capture_output=True, text=True,
+                       env={**os.environ, "FP_ROOT": os.path.dirname(sketch)})
+    if r.returncode != 0 or len(r.stdout.strip()) != 64:
+        sys.exit("Couldn't fingerprint the source; nothing published. " + r.stderr[-500:])
+    return r.stdout.strip()
+
 def cmd_build(a):
     units, site = paths(a)
     rec = load(units, a.order)
@@ -167,6 +176,7 @@ def cmd_build(a):
         sys.exit("local_config.h must not set UNIT_ID; the build adds it.")
     sketch = os.path.abspath(a.sketch)
     version = _sketch_version(sketch)
+    fp_before = _fingerprint(a.order, sketch)
 
     work = tempfile.mkdtemp(prefix="hakari-build-", dir=a.work)
     try:
@@ -215,6 +225,14 @@ def cmd_build(a):
                 with open(os.path.join(sk, inc.group(1)), encoding="utf-8") as f:
                     profile = re.search(r'#define PROFILE_NAME "([^"]+)"', f.read())
         profile = profile.group(1) if profile else "4Runner 3rd gen '99-'02 automatic"
+
+        # Provenance (private, not published): which exact source this image came from,
+        # so flash_unit.sh can refuse an image the simulator never checked.
+        fp = _fingerprint(a.order, sketch)
+        if fp != fp_before:
+            sys.exit("Source changed while building; nothing published. Build again.")
+        with open(os.path.join(order_dir(units, a.order), "built-from.txt"), "w") as f:
+            f.write(f"{fp} {_sha(app)} {version}\n")
 
         dest = os.path.join(site, "u", folder_for(rec["key"]))
         # Keep the release being replaced as "previous" (one step back).

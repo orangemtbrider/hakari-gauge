@@ -23,6 +23,14 @@ int main() {
   CHECK(extColdVerdict(12, false, 12, true, 12) == EXT_L1);    // L0 didn't decode
   CHECK(extColdVerdict(12, false, 0, false, 0) == EXT_V_NONE);
   CHECK(extColdVerdict(12, true, 20.5f, true, 200) == EXT_V_NONE);   // 8.5 C off: not a match
+  // Tie broken by the converter: only a tie changes
+  CHECK(extColdVerdictTc(12, true, 13, true, 11, true, 15, true, 150) == EXT_L0);
+  CHECK(extColdVerdictTc(12, true, 13, true, 150, true, 15, true, 12) == EXT_L1);
+  CHECK(extColdVerdictTc(12, true, 13, true, 11, true, 15, true, 14) == EXT_V_BOTH);   // both converters match
+  CHECK(extColdVerdictTc(12, true, 13, false, 0, true, 15, false, 0) == EXT_V_BOTH);  // no converter: still a tie
+  CHECK(extColdVerdictTc(12, true, 13, true, 99, true, 15, true, 150) == EXT_V_BOTH); // neither converter matches
+  CHECK(extColdVerdictTc(12, true, 14, true, 150, true, 184, true, 12) == EXT_L0);    // not a tie: converter ignored
+  CHECK(extColdVerdictTc(12, true, 199, true, 12, true, 184, true, 12) == EXT_V_NONE);
 
   // State machine
   uint8_t m = 0;
