@@ -238,10 +238,10 @@ static void checkCommand(const std::string &c) {
     if (!clearWasConfirmed()) fail("read-only: mode 04 only after the two-tap confirm", fmt("04 sent at %.1f s without a confirm", nowS()));
     return;
   }
-  if (c == "21D9") {
-    if (TRANS_SOURCE != TRANS_TOYOTA_EXT) fail("profile: 21D9 only on TOYOTA_EXT profiles", "sent 21D9");
-    else if (!TRUCK_CAN) fail("profile: 21D9 only on CAN trucks", "sent 21D9 on K-line");
-    if (ad.header != "7E0") fail("protocol: 21D9 sent with header 7E0", "header was " + ad.header);
+  if (c == TOYOTA_EXT_REQ) {
+    if (TRANS_SOURCE != TRANS_TOYOTA_EXT) fail("profile: " TOYOTA_EXT_REQ " only on TOYOTA_EXT profiles", "sent " + c);
+    else if (!TRUCK_CAN) fail("profile: " TOYOTA_EXT_REQ " only on CAN trucks", "sent " + c + " on K-line");
+    if (ad.header != "7E0") fail("protocol: " TOYOTA_EXT_REQ " sent with header 7E0", "header was " + ad.header);
     return;
   }
   fail(k, "sent '" + c + "'");
@@ -309,14 +309,26 @@ static std::string answer(const std::string &c, int &latencyMs) {
       default:      return "NO DATA";
     }
   }
-  if (c == "21D9") {
+  if (c == TOYOTA_EXT_REQ) {
     if (!truck.hasExt || ad.header != "7E0") return "NO DATA";
     auto raw = [&](float t) { return clampi((t + 40) * 1800 / 7, 1, 65535); };
     int p = raw(model(P_TRANS, d)), q = raw(model(P_TRANS2, d));
-    std::vector<int> b = { 0x61, 0xD9, 0x10, 0x20, 0x30, 0x40, p >> 8, p & 255, q >> 8, q & 255, 0, 0, 0, 0, 0 };
-    if (truck.extLayout == 1) b = { 0x61, 0xD9, 0x10, 0x20, 0x30, p >> 8, p & 255, q >> 8, q & 255, 0, 0, 0, 0, 0, 0 };
-    // Unknown layout: both of the dash's guesses land far from any real temp (199 C and 184 C)
-    if (truck.extLayout == 2) b = { 0x61, 0xD9, 0x10, 0x20, 0x30, 0xE0, 0xF0, 0x00, 0xF0, 0x00, p >> 8, p & 255, 0, 0, 0 };
+    // Reply: 61, the PID, then data bytes counted from 0 (the profile's TOYOTA_EXT_PAN_BYTE / _TC_BYTE).
+    // Layout 1 = the truck uses the self-check's second guess (TOYOTA_EXT_ALT_SHIFT bytes away).
+    const int pid = (int)strtol(TOYOTA_EXT_PID, nullptr, 16), sh = TOYOTA_EXT_ALT_SHIFT;
+    std::vector<int> b = { 0x61, pid, 0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    auto put = [&](int byte, int v) { b[2 + byte] = v >> 8; b[3 + byte] = v & 255; };
+    if (truck.extLayout == 0) { put(TOYOTA_EXT_PAN_BYTE, p); put(TOYOTA_EXT_TC_BYTE, q); }
+    if (truck.extLayout == 1) { put(TOYOTA_EXT_PAN_BYTE + sh, p); put(TOYOTA_EXT_TC_BYTE + sh, q); }
+    // Unknown layout: both of the dash's guesses land far from any real temp (~199 C and ~184 C);
+    // the real value sits further on, where neither guess looks
+    if (truck.extLayout == 2) {
+      b[2 + TOYOTA_EXT_PAN_BYTE] = 0xF0; b[3 + TOYOTA_EXT_PAN_BYTE] = 0x00;
+      b[2 + TOYOTA_EXT_PAN_BYTE + sh] = 0xE0; b[3 + TOYOTA_EXT_PAN_BYTE + sh] = 0xF0;
+      if (sh > 0) b[2 + TOYOTA_EXT_PAN_BYTE] = 0xF0;
+      put(TOYOTA_EXT_PAN_BYTE + 6, p);
+    }
+    b.resize(15);
     std::string s = fmt("%03X", (int)b.size());
     size_t i = 0;
     for (int fr = 0; i < b.size(); fr++) {

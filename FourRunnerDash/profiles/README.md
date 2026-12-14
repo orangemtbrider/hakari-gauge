@@ -11,6 +11,7 @@ You pick one in `FourRunnerDash/local_config.h`. That file isn't shared on GitHu
 | `tacoma_1stgen_auto.h` | Tacoma '99–'04 automatic | TACOMA | Mode 01 PID B4 (assumed, unverified) | Trans + coolant | No |
 | `tacoma_1stgen_no_trans.h` | Tacoma '96–'98, or any manual | TACOMA | None | Coolant + volts | No |
 | `gx470.h` | Lexus GX470 | GX470 | Mode 21 PID D9 on 2005+ CAN, pan + torque converter (unverified); B4 on 2003–04; cold-start self-check; learned thermostat threshold (80–84 °C) | Trans + coolant, converter in the strip | No |
+| `gx460.h` | Lexus GX460 (2010+) | GX460 | Mode 21 PID 82 ("2182", header 7E0), pan bytes A,B + torque converter C,D (unverified; sources in the file); cold-start self-check; thermostat 80–84 °C placeholder with learned threshold | Trans + coolant, converter in the strip | No |
 | `4runner_4thgen_v8.h` | 4Runner 4th gen V8 | 4RUNNER | Same as the GX470 (including the self-check and learned thermostat threshold) | Trans + coolant, converter in the strip | No |
 | `4runner_4thgen_v6.h` | 4Runner 4th gen V6 (2003–09) | 4RUNNER | Same requests as the V8 (unverified on a V6); cold-start self-check on every year; thermostat 80–84 °C (manual) with a learned threshold | Trans + coolant, converter in the strip | No |
 | `landcruiser_80.h` | Land Cruiser 80, '96–'97 (1FZ-FE, OBD-II) | LC80 | None | Coolant + volts | No |

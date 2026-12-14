@@ -107,8 +107,9 @@
 // dash prints every 21D9 reply on the serial monitor so the bytes can be checked
 // against Techstream or a ScanGauge; a reading that never arrives just shows N/A.
 // What the published sources say (checked 2026-12-07):
-//  - Request: header 7E0 (engine ECU), mode 21 PID D9, "21D9". The 2010+ request
-//    2182 doesn't apply to these years. ScanGauge X-Gauge list (TXD 07E021D9, "CANSF
+//  - Request: header 7E0 (engine ECU), mode 21 PID D9, "21D9". 2010+ trucks (GX460)
+//    use PID 82 instead ("2182"): a profile sets TOYOTA_EXT_PID "82" and its own bytes
+//    (profiles/gx460.h has the sources). ScanGauge X-Gauge list (TXD 07E021D9, "CANSF
 //    Pre 2010", "4-Runner 2005+"): scangauge.com/support/x-gauge-commands/toyota-lexus-scion/
 //    and scangauge.com/xgauge/toyota-lexus-scion-cansf-transmission-temperature/ ;
 //    GX owners: forum.ih8mud.com/threads/transmission-temps-a750f.1352756/
@@ -136,8 +137,16 @@
 #ifndef TOYOTA_EXT_AUTO_CHECK
 #define TOYOTA_EXT_AUTO_CHECK 1    // cold-start check of the byte layout (see above)
 #endif
-#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE < 1 || TOYOTA_EXT_TC_BYTE < 1)
-#error "TOYOTA_EXT_AUTO_CHECK also tries one byte earlier: the configured bytes must be 1 or more"
+#ifndef TOYOTA_EXT_PID
+#define TOYOTA_EXT_PID "D9"        // mode 21 PID: "D9" for 2005-09 CAN trucks, "82" for 2010+
+#endif
+#define TOYOTA_EXT_REQ  "21" TOYOTA_EXT_PID   // request sent to the engine ECU
+#define TOYOTA_EXT_ECHO "61" TOYOTA_EXT_PID   // start of its reply
+#ifndef TOYOTA_EXT_ALT_SHIFT
+#define TOYOTA_EXT_ALT_SHIFT -1    // the self-check's second guess: this many bytes from the first
+#endif
+#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE + TOYOTA_EXT_ALT_SHIFT < 0 || TOYOTA_EXT_TC_BYTE + TOYOTA_EXT_ALT_SHIFT < 0)
+#error "TOYOTA_EXT_AUTO_CHECK also tries TOYOTA_EXT_ALT_SHIFT bytes away: that byte must exist (0 or more)"
 #endif
 #include "trans_check.h"
 
@@ -1710,7 +1719,7 @@ void expireReadings() {
 // Returns true while the sequence is still going.
 bool extTransStep(int8_t st) {
   if (extStep == 1) {                                // header set (or not): ask
-    if (st == ELM_SUCCESS) { elm.sendCommand("21D9"); extStep = 2; return true; }
+    if (st == ELM_SUCCESS) { elm.sendCommand(TOYOTA_EXT_REQ); extStep = 2; return true; }
     extGot = 0;
   } else if (extStep == 2) {                         // reply in: decode, then restore
     // Both byte layouts are decoded; the self-check (trans_check.h) picks which one shows
@@ -1718,12 +1727,12 @@ bool extTransStep(int8_t st) {
     if (st == ELM_SUCCESS) {
       extG[0] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extP[0], extT[0]);
 #if TOYOTA_EXT_AUTO_CHECK
-      extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE - 1, TOYOTA_EXT_TC_BYTE - 1, extP[1], extT[1]);
+      extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE + TOYOTA_EXT_ALT_SHIFT, TOYOTA_EXT_TC_BYTE + TOYOTA_EXT_ALT_SHIFT, extP[1], extT[1]);
 #endif
     }
     int a = (extLay == EXT_L1) ? 1 : 0;
     extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
-    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d (layout %d)\n", elm.payload, extGot, a);   // for checking the bytes on a new truck
+    if (st == ELM_SUCCESS) Serial.printf(TOYOTA_EXT_REQ " reply: %s -> %d (layout %d)\n", elm.payload, extGot, a);   // for checking the bytes on a new truck
   } else {                                           // header restored: done
     if (st != ELM_SUCCESS) Serial.println("ATSH7DF got no OK");
     extStep = 0;
@@ -2812,10 +2821,10 @@ int decodeToyotaExt(const char *payload, int panByte, int tcByte, float &pan, fl
   uint8_t b[16];
   int need = (panByte > tcByte ? panByte : tcByte) + 2;
   int haveTc = 1;
-  if (need > 16 || !hexAfter(payload, "61D9", need, b)) {
+  if (need > 16 || !hexAfter(payload, TOYOTA_EXT_ECHO, need, b)) {
     need = panByte + 2;
     haveTc = 0;
-    if (need > 16 || !hexAfter(payload, "61D9", need, b)) return 0;
+    if (need > 16 || !hexAfter(payload, TOYOTA_EXT_ECHO, need, b)) return 0;
   }
   uint16_t p = (b[panByte] << 8) | b[panByte + 1];
   if (p == 0) return -1;
@@ -3033,7 +3042,7 @@ void doProtoCheck() {
   protoKnown = ok && isxdigit((unsigned char)d[0]) && d[0] != '0';   // "0"/"A0": not found yet, ask again later
   if (!protoKnown) protoRetryAt = millis() + 10000;
   Serial.printf("Protocol %s (%s): trans temp via %s\n", ok ? elm.payload : "?", canProto ? "CAN" : "not CAN",
-                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? "21D9" : "01B4");
+                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? TOYOTA_EXT_REQ : "01B4");
   if (!extTrans) { rd[P_TRANS2].unsupported = true; rd[P_TRANS2].valid = false; }
 }
 
