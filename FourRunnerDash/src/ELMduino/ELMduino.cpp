@@ -2615,8 +2615,8 @@ int8_t ELM327::get_response(void)
   * void
 */
 void ELM327::parseMultiLineResponse() {
-    uint8_t totalBytes = 0;
-    uint8_t bytesReceived = 0;
+    uint16_t totalBytes = 0;      // Hakari: was uint8_t, which wrapped on replies of 128+ bytes
+    uint16_t bytesReceived = 0;
     char newResponse[PAYLOAD_LEN];
     memset(newResponse, 0, PAYLOAD_LEN * sizeof(char)); // Initialize newResponse to empty string
     char line[256] = "";
@@ -2671,8 +2671,8 @@ void ELM327::parseMultiLineResponse() {
         else { 
             if (strchr(line, ':')) {
                 char* dataStart = strchr(line, ':') + 1;
-                uint8_t dataLength = strlen(dataStart);
-                uint8_t bytesToCopy = (bytesReceived + dataLength > totalBytes) ? (totalBytes - bytesReceived) : dataLength;
+                uint16_t dataLength = strlen(dataStart);
+                uint16_t bytesToCopy = (bytesReceived + dataLength > totalBytes) ? (totalBytes - bytesReceived) : dataLength;
                 if (bytesReceived + bytesToCopy > PAYLOAD_LEN - 1) {
                     bytesToCopy = (PAYLOAD_LEN - 1) - bytesReceived;
                 }

@@ -107,8 +107,9 @@
 // dash prints every 21D9 reply on the serial monitor so the bytes can be checked
 // against Techstream or a ScanGauge; a reading that never arrives just shows N/A.
 // What the published sources say (checked 2026-12-07):
-//  - Request: header 7E0 (engine ECU), mode 21 PID D9, "21D9". The 2010+ request
-//    2182 doesn't apply to these years. ScanGauge X-Gauge list (TXD 07E021D9, "CANSF
+//  - Request: header 7E0 (engine ECU), mode 21 PID D9, "21D9". 2010+ trucks (GX460)
+//    use PID 82 instead ("2182"): a profile sets TOYOTA_EXT_PID "82" and its own bytes
+//    (profiles/gx460.h has the sources). ScanGauge X-Gauge list (TXD 07E021D9, "CANSF
 //    Pre 2010", "4-Runner 2005+"): scangauge.com/support/x-gauge-commands/toyota-lexus-scion/
 //    and scangauge.com/xgauge/toyota-lexus-scion-cansf-transmission-temperature/ ;
 //    GX owners: forum.ih8mud.com/threads/transmission-temps-a750f.1352756/
@@ -136,8 +137,16 @@
 #ifndef TOYOTA_EXT_AUTO_CHECK
 #define TOYOTA_EXT_AUTO_CHECK 1    // cold-start check of the byte layout (see above)
 #endif
-#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE < 1 || TOYOTA_EXT_TC_BYTE < 1)
-#error "TOYOTA_EXT_AUTO_CHECK also tries one byte earlier: the configured bytes must be 1 or more"
+#ifndef TOYOTA_EXT_PID
+#define TOYOTA_EXT_PID "D9"        // mode 21 PID: "D9" for 2005-09 CAN trucks, "82" for 2010+
+#endif
+#define TOYOTA_EXT_REQ  "21" TOYOTA_EXT_PID   // request sent to the engine ECU
+#define TOYOTA_EXT_ECHO "61" TOYOTA_EXT_PID   // start of its reply
+#ifndef TOYOTA_EXT_ALT_SHIFT
+#define TOYOTA_EXT_ALT_SHIFT -1    // the self-check's second guess: this many bytes from the first
+#endif
+#if TOYOTA_EXT_AUTO_CHECK && (TOYOTA_EXT_PAN_BYTE + TOYOTA_EXT_ALT_SHIFT < 0 || TOYOTA_EXT_TC_BYTE + TOYOTA_EXT_ALT_SHIFT < 0)
+#error "TOYOTA_EXT_AUTO_CHECK also tries TOYOTA_EXT_ALT_SHIFT bytes away: that byte must exist (0 or more)"
 #endif
 #include "trans_check.h"
 
@@ -730,6 +739,22 @@ int     extG[2] = { 0, 0 };        // each layout's decode of the last reply (de
 float   extP[2] = { 0, 0 }, extT[2] = { 0, 0 };
 uint8_t extVotes[4] = { 0, 0, 0, 0 };   // cold replies this cold start: L0, L1, neither, both
 const uint8_t EXT_VOTES_NEEDED = 3;      // cold replies judged before a verdict
+const uint8_t EXT_VOTES_MAX = 10;         // cold replies before giving up on this cold start
+// Which ECU answers the mode 21 trans request: 7E0 (engine ECU, the usual one) or
+// 7E1 (a separate transmission ECU on some trucks). After NO_DATA_LIMIT no-answers
+// the other one is tried; the one that answers is saved. N/A only once both failed.
+const char *const EXT_HDR_CMD[2] = { "ATSH7E0", "ATSH7E1" };
+uint8_t extHdr       = 0;          // index into EXT_HDR_CMD (saved as "extHdr")
+uint8_t extHdrSaved  = 0;
+uint8_t extHdrMisses = 0;          // ECUs in a row that gave no answer
+uint8_t extNoAnsRun  = 0;          // no-answer replies in a row from the current ECU
+bool    extNoAns     = false;      // last mode 21 reply was a no-answer (NO DATA, refusal, unreadable)
+bool    extRestorePending = false; // ATSH7DF got no OK: send it again before anything else
+// The byte check is per ECU: a layout confirmed on 7E0 says nothing about 7E1's record.
+// extLay/extMisses are the current ECU's; the slots hold both (saved per ECU).
+uint8_t extLaySlot[2]  = { EXT_UNCHECKED, EXT_UNCHECKED };
+uint8_t extMissSlot[2] = { 0, 0 };
+uint8_t coldLaneIdx    = 0;
 
 // The cold-start check runs on every TRANS_TOYOTA_EXT truck once its protocol is known:
 // 2005+ CAN (21D9, two byte layouts) and 2003-04 KWP/ISO (mode 01 PID B4, one layout,
@@ -797,6 +822,9 @@ int levelFor(PidId id, float v, int ease) {
   float t = ease * 2.0f;                 // temperatures: 2 C
   switch (id) {
     case P_TRANS:
+      // TRANS? = the bytes aren't confirmed on this truck yet: shown, but never an alarm
+      // (a believable-looking wrong byte must not warn). Coolant still alarms meanwhile.
+      if (extUnconfirmed()) return 0;
       if (v >= TRANS_CRIT_C - t) return 2;
       if (v >= TRANS_WARN_C - t) return 1;
       return 0;
@@ -1537,7 +1565,7 @@ const uint16_t ELM_TIMEOUT_MS = 4000;
 // several CAN frames (with "0:", "1:" line markers before it's joined), so the
 // TRANS_TOYOTA_EXT trucks get room to spare.
 #if TRANS_SOURCE == TRANS_TOYOTA_EXT
-const uint16_t ELM_PAYLOAD_LEN = 256;
+const uint16_t ELM_PAYLOAD_LEN = 512;   // 2182 (2010+) reply length not known for every truck
 #else
 const uint16_t ELM_PAYLOAD_LEN = 128;
 #endif
@@ -1594,6 +1622,7 @@ void resetReadings() {
   canProto = false;
   protoRetryAt = millis();
   extStep = 0;
+  extRestorePending = false;
   lastMafMs = 0;
   lastEcuOkMs = millis();       // key-off silence is counted from the (re)connect
   probeNow = false;
@@ -1626,12 +1655,22 @@ bool keyOffQuiet() {
 
 bool engineWarm() { return rd[P_COOLANT].valid && rd[P_COOLANT].value >= FT_WARM_C; }
 
+uint32_t lastIatPollMs = 0;
 void pickNextPid() {
   // Slow lane: one long-term fuel trim every 15 s, alternating banks, so the
   // fuel trim watch runs on every page without slowing the main tiles.
   if (page != PAGE_FUEL && millis() - lastSlowPollMs > 15000) {
     lastSlowPollMs = millis();
     PidId id = (slowIdx++ % 2) ? P_LTFT2 : P_LTFT1;
+    if (onTruck(id) && !(rd[id].unsupported && millis() - rd[id].lastTryMs < 30000)) { curPid = id; return; }
+  }
+  // Cold-start trans check lane: it needs intake air, which only MAIN reads. While a
+  // check could still run (not judged since the engine was last warm), read it on the
+  // other pages too, so the page the driver is on can't hold the check up.
+  // RPM too (FUEL doesn't read it): the check needs a fresh engine-run time.
+  if (page != PAGE_MAIN && extCheckActive() && !extColdDone && millis() - lastIatPollMs > 1500) {
+    lastIatPollMs = millis();
+    PidId id = (coldLaneIdx++ & 1) ? P_RPM : P_IAT;
     if (onTruck(id) && !(rd[id].unsupported && millis() - rd[id].lastTryMs < 30000)) { curPid = id; return; }
   }
   // Fuel economy lane: MAF every 2 s on the other pages, so the trip average
@@ -1666,7 +1705,7 @@ void acceptReading(PidId id, float v) {
   r.lastGoodMs = millis();
   r.unsupported = false;
   r.noData = 0;
-  if (id == P_TRANS)   { updateTripMax(v); addTransHeat(v); addTransSample(v); }
+  if (id == P_TRANS && !extUnconfirmed()) { updateTripMax(v); addTransHeat(v); addTransSample(v); }   // TRANS?: display only
   if (id == P_COOLANT) updateCoolantTrip(v);
   if (id == P_LTFT1)   checkFuelTrim(0, v);
   if (id == P_LTFT2)   checkFuelTrim(1, v);
@@ -1710,23 +1749,35 @@ void expireReadings() {
 // Returns true while the sequence is still going.
 bool extTransStep(int8_t st) {
   if (extStep == 1) {                                // header set (or not): ask
-    if (st == ELM_SUCCESS) { elm.sendCommand("21D9"); extStep = 2; return true; }
+    if (st == ELM_SUCCESS) { elm.sendCommand(TOYOTA_EXT_REQ); extStep = 2; return true; }
     extGot = 0;
   } else if (extStep == 2) {                         // reply in: decode, then restore
-    // Both byte layouts are decoded; the self-check (trans_check.h) picks which one shows
-    extG[0] = extG[1] = (st == ELM_NO_DATA) ? -1 : 0;
-    if (st == ELM_SUCCESS) {
+    // No answer = NO DATA, a refusal (7F 21 11/12/31: no mode 21 / no such record here),
+    // an overflow, or a reply that doesn't decode. Busy/pending (7F 21 21/78) and an
+    // all-zero value are answers, not refusals: they never move the dash to the other ECU.
+    const char *pl = elm.payload;
+    bool neg = (st == ELM_SUCCESS && strncmp(pl, "7F21", 4) == 0 && strstr(pl, TOYOTA_EXT_ECHO) == nullptr);
+    bool refused = neg && (strncmp(pl + 4, "11", 2) == 0 || strncmp(pl + 4, "12", 2) == 0 || strncmp(pl + 4, "31", 2) == 0);
+    extG[0] = extG[1] = (st == ELM_NO_DATA || refused) ? -1 : 0;
+    if (st == ELM_BUFFER_OVERFLOW) Serial.println(TOYOTA_EXT_REQ " reply too long for the buffer");
+    if (st == ELM_SUCCESS && !neg) {
       extG[0] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE, TOYOTA_EXT_TC_BYTE, extP[0], extT[0]);
 #if TOYOTA_EXT_AUTO_CHECK
-      extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE - 1, TOYOTA_EXT_TC_BYTE - 1, extP[1], extT[1]);
+      if (TOYOTA_EXT_ALT_SHIFT != 0)                 // 0 = no second guess (one known layout)
+        extG[1] = decodeToyotaExt(elm.payload, TOYOTA_EXT_PAN_BYTE + TOYOTA_EXT_ALT_SHIFT, TOYOTA_EXT_TC_BYTE + TOYOTA_EXT_ALT_SHIFT, extP[1], extT[1]);
 #endif
     }
+    extNoAns = st == ELM_NO_DATA || refused || st == ELM_BUFFER_OVERFLOW ||
+               (st == ELM_SUCCESS && !neg && extG[0] == 0 && extG[1] == 0);
     int a = (extLay == EXT_L1) ? 1 : 0;
     extGot = extG[a]; extPan = extP[a]; extTc = extT[a];
-    if (st == ELM_SUCCESS) Serial.printf("21D9 reply: %s -> %d (layout %d)\n", elm.payload, extGot, a);   // for checking the bytes on a new truck
-  } else {                                           // header restored: done
-    if (st != ELM_SUCCESS) Serial.println("ATSH7DF got no OK");
+    if (st == ELM_SUCCESS) Serial.printf("%s " TOYOTA_EXT_REQ " reply: %s -> %d (layout %d)\n", EXT_HDR_CMD[extHdr] + 4, elm.payload, extGot, a);   // for checking the bytes on a new truck
+  } else {                                           // header restored (3), or a restore on its own (4)
+    bool restoreOnly = (extStep == 4);
+    extRestorePending = (st != ELM_SUCCESS);         // no OK: the header may still be 7E0/7E1
+    if (extRestorePending) Serial.println("ATSH7DF got no OK: sending it again");
     extStep = 0;
+    if (restoreOnly) { queryInFlight = false; return true; }
     return false;
   }
   elm.sendCommand("ATSH7DF");
@@ -1735,8 +1786,26 @@ bool extTransStep(int8_t st) {
 }
 
 void saveExtLayout() {
-  prefs.putUChar("extLay", extLay);
-  prefs.putUChar("extMiss", extMisses);
+  extLaySlot[extHdr] = extLay; extMissSlot[extHdr] = extMisses;
+  prefs.putUChar(extHdr ? "extLay1" : "extLay", extLay);
+  prefs.putUChar(extHdr ? "extMiss1" : "extMiss", extMisses);
+}
+
+// Ask the other ECU for mode 21 from now on. Its byte layout is its own (saved per ECU:
+// unchecked until a cold start confirms it), and nothing read from the old one stays up.
+void extHop() {
+  extLaySlot[extHdr] = extLay; extMissSlot[extHdr] = extMisses;
+  extHdr ^= 1;
+  extLay = extLaySlot[extHdr]; extMisses = extMissSlot[extHdr];
+  extColdDone = false;
+  memset(extVotes, 0, sizeof(extVotes));
+  extNoAnsRun = 0;
+  rd[P_TRANS].valid = rd[P_TRANS2].valid = false;
+  rd[P_TRANS].shownText = rd[P_TRANS2].shownText = "";
+  rd[P_TRANS].oddCount = 0;
+  breakPairs(P_TRANS);
+  trCount = 0; trendDir = 0; minsToHot = -1;
+  Serial.printf("Trans: no answer, now asking %s (byte check state %02X)\n", EXT_HDR_CMD[extHdr] + 4, extLay);
 }
 
 // Byte-layout self-check (trans_check.h), on each 21D9 reply. Only replies on a cold
@@ -1751,14 +1820,20 @@ void extColdCheck() {
     memset(extVotes, 0, sizeof(extVotes));
     return;
   }
-  if (extColdDone || (extG[0] <= 0 && extG[1] <= 0) || !rd[P_IAT].valid) return;
+  // RPM must be fresh: a stale one reads as "engine not running" and would let a long idle count as a cold start
+  if (extColdDone || (extG[0] <= 0 && extG[1] <= 0) || !rd[P_IAT].valid || !rd[P_RPM].valid) return;
   uint32_t runMs = engineRunSince ? millis() - engineRunSince : 0;
   if (!extIsColdSoak(rd[P_COOLANT].value, rd[P_IAT].value, runMs)) return;
 
-  int v = extColdVerdict(rd[P_COOLANT].value, extG[0] > 0, extP[0], extG[1] > 0, extP[1]);
+  int v = extColdVerdictTc(rd[P_COOLANT].value, extG[0] > 0, extP[0], extG[0] == 2, extT[0],
+                           extG[1] > 0, extP[1], extG[1] == 2, extT[1]);
   extVotes[v == EXT_L0 ? 0 : v == EXT_L1 ? 1 : v == EXT_V_NONE ? 2 : 3]++;
-  int total = extVotes[0] + extVotes[1] + extVotes[2] + extVotes[3];
-  if (total < EXT_VOTES_NEEDED) return;
+  // A "both matched" reply says nothing (on some trucks the second guess reads random
+  // bytes that now and then land near the coolant), so it doesn't count toward the votes;
+  // EXT_VOTES_MAX replies in all still end it, inside the cold window.
+  int judged = extVotes[0] + extVotes[1] + extVotes[2];
+  int total = judged + extVotes[3];
+  if (judged < EXT_VOTES_NEEDED && total < EXT_VOTES_MAX) return;
   extColdDone = true;
 
   int verdict = EXT_V_BOTH;                        // no conclusion unless two votes agree
@@ -1787,13 +1862,21 @@ void extColdCheck() {
 // Start the byte-layout check over (SCAN TRUCK on a dash that was already scanned:
 // it may be on another truck now)
 void resetExtLayout() {
+  extHdrMisses = 0; extNoAnsRun = 0;
+  if (extHdr || extHdrSaved) { extHdr = extHdrSaved = 0; prefs.putUChar("extHdr", 0); }   // 7E0 first again
   if (!TOYOTA_EXT_AUTO_CHECK) return;
   extLay = EXT_UNCHECKED; extMisses = 0; extColdDone = false;
   memset(extVotes, 0, sizeof(extVotes));
-  saveExtLayout();
+  extLaySlot[1] = EXT_UNCHECKED; extMissSlot[1] = 0;
+  prefs.putUChar("extLay1", EXT_UNCHECKED); prefs.putUChar("extMiss1", 0);
+  saveExtLayout();                                 // ECU 0 (now current)
 }
 
 void pollStep() {
+  if (!queryInFlight && extRestorePending) {         // header not back on 7DF: nothing else until it is
+    elm.sendCommand("ATSH7DF"); extStep = 4; queryInFlight = true; lastSendMs = millis();
+    return;
+  }
   if (!queryInFlight) {
     if (keyOffQuiet()) {                     // key-off probe: any ECU answer ends the quiet,
       curPid = probeVoltsNext && LINK_HAS_VBAT ? P_VOLTS : P_COOLANT;   // and 13.2 V or more (charging) does too
@@ -1801,7 +1884,7 @@ void pollStep() {
     }
     else pickNextPid();
     lastSendMs = millis();
-    if (curPid == P_TRANS && extTrans) { elm.sendCommand("ATSH7E0"); extStep = 1; }
+    if (curPid == P_TRANS && extTrans) { elm.sendCommand(EXT_HDR_CMD[extHdr]); extStep = 1; }
     else elm.sendCommand(SPEC[curPid].cmd);
     queryInFlight = true;
     return;
@@ -1837,9 +1920,17 @@ void pollStep() {
     v = extPan;
     // The converter temp comes in the same reply. Display only: no published
     // alarm limits for it, so it never alarms.
-    if (extGot == 2 && extTc >= SPEC[P_TRANS2].lo && extTc <= SPEC[P_TRANS2].hi) {
+    bool tcOk = extGot == 2 && extTc >= SPEC[P_TRANS2].lo && extTc <= SPEC[P_TRANS2].hi;
+    if (tcOk && extCheckActive() && rd[P_COOLANT].valid && (extPan > rd[P_COOLANT].value + EXT_CONF_OVER_C || extTc > rd[P_COOLANT].value + EXT_CONF_OVER_C + 15))
+      tcOk = false;                                  // can't be real (see EXT_CONF_OVER_C)
+    if (tcOk && extUnconfirmed())                  // TRANS?: both values must read like a trans
+      tcOk = extUnconfPlausible(extPan, SPEC[P_TRANS].lo, SPEC[P_TRANS].hi, rd[P_COOLANT].valid, rd[P_COOLANT].value, TRANS_WARN_C) &&
+             extUnconfPlausible(extTc, SPEC[P_TRANS2].lo, SPEC[P_TRANS2].hi, rd[P_COOLANT].valid, rd[P_COOLANT].value, TRANS_WARN_C);
+    if (tcOk) {
       rd[P_TRANS2].value = extTc; rd[P_TRANS2].valid = true; rd[P_TRANS2].lastGoodMs = millis();
       rd[P_TRANS2].unsupported = false;
+    } else if (extGot == 2) {
+      rd[P_TRANS2].valid = false;                    // not believable: not shown
     } else if (extGot == 1) {
       rd[P_TRANS2].unsupported = true;               // reply too short to hold it
     }
@@ -1859,7 +1950,20 @@ void pollStep() {
     // until then the previous value (and any alarm) stays up, so a genuinely
     // hot trans stays red. Other readings out of range are always dropped.
     bool isTemp = (SPEC[curPid].fmt == F_TEMP || SPEC[curPid].fmt == F_TRANS);
-    if (inRange || (isTemp && ++r.oddCount >= 2)) {
+    if (curPid == P_TRANS && extTrans) {
+      extHdrMisses = 0; extNoAnsRun = 0;             // this ECU answers: keep it
+      if (extHdr != extHdrSaved) { extHdrSaved = extHdr; prefs.putUChar("extHdr", extHdr); }
+    }
+    // Byte layout not confirmed yet (TRANS?): only a believable trans temp is shown, so a
+    // wrong byte can't raise an alarm (or set the trip max) before the first cold start.
+    bool impossible = (curPid == P_TRANS && extCheckActive() && rd[P_COOLANT].valid && v > rd[P_COOLANT].value + EXT_CONF_OVER_C);
+    if (impossible || (curPid == P_TRANS && extUnconfirmed() &&
+        !extUnconfPlausible(v, SPEC[P_TRANS].lo, SPEC[P_TRANS].hi, rd[P_COOLANT].valid, rd[P_COOLANT].value, TRANS_WARN_C))) {
+      r.oddCount = 0;
+      breakPairs(curPid);
+      r.valid = rd[P_TRANS2].valid = false;          // nor does an older one stay up
+      Serial.printf("TRANS? reading %.1f C not believable (coolant %.1f C): not shown\n", v, rd[P_COOLANT].value);
+    } else if (inRange || (isTemp && ++r.oddCount >= 2)) {
       r.oddCount = inRange ? 0 : 2;
       acceptReading(curPid, v);
     } else {
@@ -1872,7 +1976,17 @@ void pollStep() {
     // but only while other readings are coming in. Timeouts and junk don't count,
     // and a quiet ECU (key off) never turns tiles into N/A.
     bool ecuTalking = ecuSeen && millis() - lastEcuOkMs < 5000;
-    if (got == -1 && fromEcu && ecuTalking && ++r.noData >= NO_DATA_LIMIT) {
+    bool extTr = (curPid == P_TRANS && extTrans && got != -2);
+    if (extTr && !extNoAns) extNoAnsRun = 0;
+    if (extTr && extNoAns) {
+      // This ECU gives no answer: after NO_DATA_LIMIT in a row ask the other one (every
+      // time once trans is N/A, so the 30 s retries alternate). N/A once both have failed.
+      if (fromEcu && ecuTalking && ++extNoAnsRun >= (r.unsupported ? 1 : NO_DATA_LIMIT)) {
+        if (TOYOTA_EXT_AUTO_CHECK) extHop(); else extNoAnsRun = 0;
+        if (extHdrMisses < 255) extHdrMisses++;
+        if (extHdrMisses >= 2 || !TOYOTA_EXT_AUTO_CHECK) { r.unsupported = true; r.valid = false; }
+      }
+    } else if (got == -1 && fromEcu && ecuTalking && ++r.noData >= NO_DATA_LIMIT) {
       r.unsupported = true;
       r.valid = false;
       if (curPid == P_RPM) engineRunSince = 0;     // no RPM = engine not known to be running
@@ -2143,10 +2257,15 @@ void loadMaint() {
     thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
   }
   if (TOYOTA_EXT_AUTO_CHECK && TRANS_SOURCE == TRANS_TOYOTA_EXT) {
-    extLay = extSanitize(prefs.getUChar("extLay", EXT_UNCHECKED));
-    extMisses = prefs.getUChar("extMiss", 0);
+    extHdr = extHdrSaved = prefs.getUChar("extHdr", 0) & 1;
+    extLaySlot[0] = extSanitize(prefs.getUChar("extLay", EXT_UNCHECKED));
+    extMissSlot[0] = prefs.getUChar("extMiss", 0);
+    extLaySlot[1] = extSanitize(prefs.getUChar("extLay1", EXT_UNCHECKED));
+    extMissSlot[1] = prefs.getUChar("extMiss1", 0);
+    extLay = extLaySlot[extHdr]; extMisses = extMissSlot[extHdr];
   } else {
-    extLay = EXT_L0;                               // check off: always the configured bytes
+    extHdr = extHdrSaved = 0;                      // check off: 7E0 only (no unchecked ECU switch)
+    extLay = EXT_L0;                               // and always the configured bytes
   }
   loadTripSum();
 }
@@ -2812,10 +2931,10 @@ int decodeToyotaExt(const char *payload, int panByte, int tcByte, float &pan, fl
   uint8_t b[16];
   int need = (panByte > tcByte ? panByte : tcByte) + 2;
   int haveTc = 1;
-  if (need > 16 || !hexAfter(payload, "61D9", need, b)) {
+  if (need > 16 || !hexAfter(payload, TOYOTA_EXT_ECHO, need, b)) {
     need = panByte + 2;
     haveTc = 0;
-    if (need > 16 || !hexAfter(payload, "61D9", need, b)) return 0;
+    if (need > 16 || !hexAfter(payload, TOYOTA_EXT_ECHO, need, b)) return 0;
   }
   uint16_t p = (b[panByte] << 8) | b[panByte + 1];
   if (p == 0) return -1;
@@ -3033,7 +3152,7 @@ void doProtoCheck() {
   protoKnown = ok && isxdigit((unsigned char)d[0]) && d[0] != '0';   // "0"/"A0": not found yet, ask again later
   if (!protoKnown) protoRetryAt = millis() + 10000;
   Serial.printf("Protocol %s (%s): trans temp via %s\n", ok ? elm.payload : "?", canProto ? "CAN" : "not CAN",
-                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? "21D9" : "01B4");
+                TRANS_SOURCE == TRANS_NONE ? "none" : extTrans ? TOYOTA_EXT_REQ : "01B4");
   if (!extTrans) { rd[P_TRANS2].unsupported = true; rd[P_TRANS2].valid = false; }
 }
 
