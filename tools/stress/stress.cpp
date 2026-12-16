@@ -1651,7 +1651,7 @@ static void scnTrip(const char *dir) {
   truck.force.erase(P_COOLANT); truck.force.erase(P_TRANS);
   runFor(14 * 60);                                         // the auto code check runs in here
   drawTripPage(true);
-  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/trip_this.ppm").c_str()); }
+  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/" PROFILE_NAME_SHORT "_trip_this.ppm").c_str()); }
   tripExpect(tripCur.warnCount >= 1 && (tripCur.warnMask & TW_COOLANT), "trip: engine warning counted",
          fmt("count %d mask 0x%02x", tripCur.warnCount, tripCur.warnMask));
   if (TRANS_SOURCE != TRANS_NONE)
@@ -1686,7 +1686,7 @@ static void scnTrip(const char *dir) {
   tripExpect(tripCur.driveSec == 0 && tripCur.warnCount == 0, "trip: parked time is not a trip", fmt("drive %u count %d", tripCur.driveSec, tripCur.warnCount));
   keyOn(); recovers(KEYOFF_PROBE_S + 30, "key on after the trip");
   page = PAGE_TRIP; fullRedraw(); runFor(60);
-  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/trip_both.ppm").c_str()); }
+  if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/" PROFILE_NAME_SHORT "_trip_both.ppm").c_str()); }
   pass("trip: TRIP page draws through key off and on");
   // Garbage in flash: a record that fails its checks is ignored, not shown. Newest copy bad:
   // the older one is used. Both bad: nothing (and not 1.0.0's out-of-date key either).
