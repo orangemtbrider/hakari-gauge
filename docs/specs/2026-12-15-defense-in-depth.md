@@ -26,9 +26,12 @@ is merged, **every existing order needs `tools/stress/verify_order.sh ORDER PROF
 again before any reflash**; `flash_unit.sh` will refuse until it has passed.
 `FW_VERSION` goes to 1.1.0 so the field log (item 10) can tell the two apart.
 
-Saved data stays compatible both ways: the new firmware still writes every old flash
-key, so rolling a gauge back to 1.0.0 from the update page keeps its odometer,
-settings and trips.
+Saved data: 1.1.0 reads everything 1.0.0 saved (single values unchanged; the trip,
+PID-mask and thermostat records are moved into checked records on first boot). Rolling
+a gauge back to 1.0.0 keeps the odometer, oil and heat counters, settings, trans layout
+and adapter address, which stay plain NVS entries. It does not keep what changed under
+1.1.0 in the moved records: 1.0.0 sees the trips, PID mask and thermostat samples as they
+were before the update (stale but valid; a SCAN TRUCK refreshes the mask).
 
 ## Items
 
@@ -45,7 +48,9 @@ Build:
   truck's battery reading is low (< 11.0 V) or just moved by 1.0 V or more between two
   readings. They are deferred, not dropped: the next good reading lets them through.
   Saves the owner asks for (settings, odometer entry) are never blocked. With no
-  battery reading at all (wired board without a divider) nothing is blocked.
+  battery reading at all (wired board without a divider) nothing is blocked. A reading
+  older than 30 s no longer holds saves, except a low one, which holds for 5 minutes of
+  silence (the adapter often drops out during a deep crank or on a dying battery).
 - `docs/bench-power-test.md`: crank dips, slow sag and on/off cycling on a bench supply.
 - Stress scenario `power`: a crank dip at a stop (no routine save during the dip, the
   save happens after), and power cut during a save (torn write) followed by a reboot.
@@ -67,9 +72,13 @@ Build:
   CRC-32. Two slots per block (A and B); each save writes the older slot. Load = newest
   slot with a good CRC, else the other slot, else the old keys (as 1.0.0 wrote them,
   sanitised as before), else defaults.
-- Blocks: `mt` odometer/oil/heat, `st` settings, `pm` supported-PID mask, `th`
-  thermostat samples, `ex` trans layout check, `tL`/`tC` trips, `ob` adapter address,
-  `rl` reset log (new, item 1).
+- Blocks (as built): `tL`/`tC` last and current trip, `pm` supported-PID mask, `th`
+  thermostat samples, `rl` reset log (new, item 1). Single values (odometer, oil, heat,
+  settings, trans layout, adapter address) stay plain NVS entries: NVS already
+  checksums each entry and swaps it atomically, so a second copy adds nothing there,
+  and leaving them alone keeps them readable by 1.0.0.
+- Migration: the 1.0.0 keys (`trL`, `trC`, `pidMask`, `thS`) are read only when no
+  checked record exists, and are no longer written.
 
 Acceptance:
 - `tools/test/saved_block_test` passes: good round trip, every single-byte change in a
@@ -114,20 +123,27 @@ Acceptance:
 ### 5. Record and replay (T1)
 
 Build:
-- `docs/obd-capture-format.md`: one line per exchange (time, command, raw reply).
+- `docs/obd-capture-format.md`: one line per exchange (time, command, latency, raw
+  reply, timeout flag), a header naming the profile, truck and adapter, and expectations
+  taken from the truck's own gauges.
+- Recorder on the gauge (`obd_capture.h`): serial `capture on` / `capture off`. It sits
+  between the ELM code and the link and only listens.
+- Stress `record FILE`: the dash's own recorder against the fake truck, for testing
+  replay only (marked as simulator data, never committed as a seed).
 - Stress scenario `replay FILE`: plays a capture as the adapter's answers and runs every
   always-on safety check against it.
 - Seeds: only real captures that already exist. If none exist, the folder stays empty
   and the report says so. No invented data.
 
 Acceptance: a replay run on a capture produces the same RESULT lines twice; a capture
-with a malformed line is refused with the line number.
+with a malformed line is refused with the line number; a capture from another profile
+is refused (`tools/stress/test_replay.sh`).
 
 ### 6. Mutation testing (T1)
 
-Build: `tools/test/mutate.sh`: applies one deliberate bug at a time to a copy of
+Build: `tools/test/mutate.py`: applies one deliberate bug at a time to a copy of
 `trans_check.h` and the alarm logic in the sketch, runs the tests, and lists any bug the
-tests did not catch ("survivors").
+tests did not catch ("survivors"). Also covers the new checked records and power guard.
 
 Acceptance: every mutant is killed, or each survivor is listed in this spec with the test
 that was added or the reason it can't be.
@@ -172,8 +188,52 @@ is linked (checked on a temporary log).
 ## Rollback
 
 Every item is in its own commit on this branch. Firmware: flash the previous image from
-the update page (saved data stays readable, see above). Tools: revert the commit.
+the update page (see Release impact for what 1.0.0 keeps). Tools: revert the commit.
 
 ## Results
 
-Filled in as each item lands (see the end of this file).
+Checks run on the Mac (stress builds and the ESP32 compile on the Toshiba drive). "Plant"
+= a deliberate bug put into a copy, to prove the check fails when the code is wrong.
+Nothing here ran on a board: no serial port was opened and nothing was flashed.
+
+| Item | Check | Result | Plant |
+|---|---|---|---|
+| 1 Car power | `power_guard_test` | 27/27 | low-volt check removed: 5 fail; jump check removed: 1 fails; the 30 s rule for a low reading (before review): 2 fail |
+| 1 | stress `power` (crank dip, recovery, torn save + reboot, brownout count) | pass | guard always "steady": 3 checks fail (dip holds, no writes during the dip, trip save waits) |
+| 1 | bench procedure `docs/bench-power-test.md` | written | needs the bench supply (Alex) |
+| 2 Flash records | `saved_block_test` | 21/21 | CRC check removed: 4 fail |
+| 2 | stress `nvs` 0-11 (8-11 new), `trip` fallback | pass | CRC skipped: nvs 8, `power` torn write and trip fallback fail |
+| 3 CI | `.github/workflows/checks.yml` parses; the two jobs' commands pass locally except the known wired finding | done | not run on GitHub (needs a push) |
+| 3 | required-check proposal `docs/proposals/2026-12-15-required-ci-check.md` | written | ruleset unchanged (Alex) |
+| 4 Core dumps | ESP32 compile (gx460, no boot video) | 1,274,218 B (62%), +7,296 B over base | |
+| 4 | the image's embedded ELF hash (offset 0xb0) equals the SHA-256 of the kept ELF, so `elf=` finds the right file | match | |
+| 4 | `test_crash_report.sh` against a real ELF (incl. a task name with a space, a report without elf=) | 8/8 | ELF check removed: 1 fails; old task regex: 1 fails |
+| 5 Replay | `test_replay.sh gx470`: round trip, same RESULT lines twice, bad line (line number), unknown and wrong expectation, other profile, a cut-off line | 8/8 | replay range check disabled: 1 fails |
+| 5 | `obd_capture_test` (the recorder: pass-through, sync, timeout, cut-off reply and command) | 8/8 | recorder before review (no `truncated` flag): 2 fail |
+| 5 | real captures | none exist yet | first one needs a truck (Alex) |
+| 6 Mutation | `mutate.py`, 24 mutants | first run 20/24; survivors T10, A2/A5 (warnings late), A4, A6, A7 got tests (see commit 203c2cf); rerun after the fixes: all 24 killed (T, S, P in the second full run; A1-A8 rerun on the final code, 8/8) | each new test checked against its plant by hand first |
+| 7 Soak | `docs/soak-test.md` | written | docs only |
+| 8 Release record | `test_flash_unit.sh` (record written only when all 4 parts read back) | 15/15 | readback bypassed: 7 fail |
+| 9 Readback gate | same test, gate 5 | 15/15 | as above |
+| 10 Field log | `test_field_log.sh` | 10/10 | repeat flag removed: 1 fails |
+| all | `tests/run_tests.sh` | all pass except 2 known | |
+| all | quick stress suite (`run_all.sh quick`), every profile incl. 2003-04 KWP and the replay round trip, on the final code | 252 runs, 1,123 checks, 0 failures, 31 min | |
+
+Code review (fresh, high effort, on the 8 commits of this branch): 8 findings, all fixed.
+CI timeout raised to 180 min with the measured time (the quick suite takes ~30 min on an
+8-core Mac); crash_report.py decodes task names with a space and says to use --elf for a
+report without elf=; the recorder marks a cut-off command or reply `truncated` and replay
+refuses it; a low battery reading now holds saves for 5 min of silence, not 30 s (the
+adapter often drops out in a deep crank); the capture doc says recording slows polling
+a little; the release record names its toolchain fields `installed_*`.
+
+Known, not fixed here (a product decision, PR #12's code): `test_wired` fails "sketch
+request 21 / 2182 is in the allowlist". The wired allowlist allows only 21 D9 on 7E0,
+so a GX460's 21 82 is refused on wired builds and trans shows N/A (fails closed). This
+also keeps the CI `unit-tests` job red until it is decided.
+
+Found while building: `tests/run_tests.sh` didn't compile on main since the GX460 commit
+(TOYOTA_EXT_REQ/ECHO not extracted). Fixed in 470da60.
+
+Not verified on hardware: the gate-5 readback of the bootloader at 0x1000, the
+`crash_report.py read` path, the `diag`/RESTARTS screens, and the recorder on a truck.
