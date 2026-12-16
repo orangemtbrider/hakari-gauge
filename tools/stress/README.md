@@ -15,7 +15,22 @@ Everything is compiled with AddressSanitizer and UndefinedBehaviorSanitizer, so 
 tools/stress/run_all.sh quick
 ```
 
-`quick` takes about 10 minutes. Without it, the full suite takes about an hour: every scenario on all 7 vehicle profiles, plus 52 days of driving on the default profile, which crosses the `millis()` wrap. Results go to `tools/stress/build/results/`, one file per profile and scenario. The script exits with 1 if any check fails, except known findings that are listed in `KNOWN`.
+`quick` takes about 30 minutes. Without it, the full suite takes longer: every scenario on all 9 vehicle profiles, plus 52 days of driving on the default profile, which crosses the `millis()` wrap. Results go to `tools/stress/build/results/`, one file per profile and scenario. The script exits with 1 if any check fails, except known findings that are listed in `KNOWN`.
+
+Faster, same checks:
+
+```bash
+tools/stress/run_fast.sh quick            # same jobs and pass rule as run_all.sh, on all cores
+tools/stress/run_fast.sh quick wired      # the wired build, likewise
+MIXED=1 tools/stress/run_fast.sh quick    # edit-test loop only: drive/parked/values without sanitizers
+tools/stress/golden.sh                    # every page, TRIP included, vs. the reference pictures
+```
+
+`run_fast.sh` gets its job list from `run_all.sh` itself (`STRESS_LIST=1 run_all.sh` prints the builds and jobs instead of running them), so the two always run the same checks. It runs the builds 4 at a time (`BUILD_JOBS`; more thrashes an 8 GB Mac) and then every job from one queue, longest first, using the times saved by the last run. Results land in the same folder with the same names. Measured on an 8-core M2 with 8 GB (2026-12-16, 252 jobs, 9 profiles): `run_all.sh quick` 31.4 min; `run_fast.sh quick` 17.0 and 24.6 min on two runs, with the same 252 results and pass counts. The floor is the CPU work, about 6,200 CPU-seconds / 8 cores = 13 min, and the slowest single job (transcheck, 6-9 min) sets the shortest possible run. The repo sitting in an iCloud-synced folder slows every run and can leave duplicate result files ("name 2.txt"); keep checkouts out of iCloud.
+
+`build.sh` caches arduino-cli's preprocess step in `build/pp/`, keyed by a hash of the whole sketch copy (its `local_config.h` included) and the ESP32 core version.
+
+`golden.sh` compares the pictures from `render` and `trip` (234 pages: 9 profiles x 6 pages x 4 extremes, plus 2 TRIP pictures each) with `golden/pages.sha256`. The pictures are deterministic, so any changed pixel shows up. After a deliberate change to the screen, look at the changed pictures, then `golden.sh update`.
 
 One scenario on one profile:
 

@@ -13,9 +13,10 @@ types and looks for that folder. Keys live only in the private units folder.
 Usage (units: --units / HAKARI_UNITS, default ~/.hakari/units; site output:
 --site-units / HAKARI_SITE_UNITS, the site's units-out folder):
   hakari_unit.py new <order>            make a unit ID + key for an order
-  hakari_unit.py build <order>          compile that order's image, publish it
+  hakari_unit.py build <order>          compile that order's image, publish it, write build.json
   hakari_unit.py card <order>           printable card with the key and a QR code
   hakari_unit.py rotate <order>         new key (old one stops working), rebuilds
+  hakari_unit.py verify <order>         rebuild from the recorded commit, compare SHA-256s
   hakari_unit.py list                   orders, unit IDs, versions (no keys)
   hakari_unit.py check                  is a key well formed? which folder? (asks for it)
 
@@ -42,6 +43,10 @@ PARTS = [("bootloader", 0x1000, "FourRunnerDash.ino.bootloader.bin"),
          ("boot_app0", 0xE000, "boot_app0.bin"),
          ("app", 0x10000, "FourRunnerDash.ino.bin")]
 APP_SLOT = 2031616                                # no_fs app slot
+APP_WARN = 0.87                                   # flash budget: warn above 87 % (little room left for new code)
+VIDEO_MAX = 750 * 1024                            # boot video budget (BOOT_VIDEO_BYTES)
+# Files that are per-dash, generated or local, so never part of "is the tree clean?"
+NOT_SOURCE = ("local_config.h", "boot_video_data.h", "CLAUDE.md", ".DS_Store")
 
 
 # ------------------------------------------------------------------ keys
@@ -147,6 +152,73 @@ def _sketch_version(sketch):
         sys.exit("FW_VERSION not found in the sketch.")
     return m.group(1)
 
+def _git(sketch, *args):
+    r = subprocess.run(["git", "-c", "core.fileMode=false", "-C", sketch, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def _source_state(sketch):
+    """(commit, [changed files]) for the sketch folder. Changed = tracked edits or
+    untracked files, minus the per-dash files the build brings in itself."""
+    commit = _git(sketch, "rev-parse", "HEAD")
+    if commit is None:
+        return None, ["(not a git checkout)"]
+    st = _git(sketch, "status", "--porcelain", "--untracked-files=all", "--", ".") or ""
+    changed = [l[3:] for l in st.splitlines()
+               if l[3:].rsplit("/", 1)[-1] not in NOT_SOURCE and "/._" not in "/" + l[3:]]
+    return commit, changed
+
+def _toolchain():
+    v = subprocess.run([ACLI, "version"], capture_output=True, text=True).stdout.strip()
+    core = os.path.expanduser("~/.arduino-fourrunner/data/packages/esp32/hardware/esp32")
+    cores = sorted(os.listdir(core)) if os.path.isdir(core) else []
+    return {"arduino_cli": v, "esp32_core": cores, "fqbn": FQBN}
+
+def _lock(work):
+    """One build at a time in the shared build folder (it is kept between builds)."""
+    import fcntl
+    os.makedirs(work, exist_ok=True)
+    f = open(os.path.join(work, ".lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+def _compile(sketch, extra, unit_id, work, epoch):
+    """Compile one unit's image. Returns (build folder, size line).
+
+    Reproducible: the same commit + the same sketch-extra files give the same
+    bytes (checked 2026-12-10: two clean builds, identical SHA-256). Two things
+    made it differ before: the ESP32 core stamps __DATE__/__TIME__ into its
+    "Software Info" report (pinned here with SOURCE_DATE_EPOCH = the commit's
+    time), and the image carries a hash of the ELF, whose debug info holds the
+    build folder's path (a fixed folder now, not a random temp one). The fixed
+    folder also keeps compiled libraries between builds: ~60 s -> ~23 s."""
+    sk = os.path.join(work, "FourRunnerDash")
+    shutil.rmtree(sk, ignore_errors=True)
+    # The whole sketch folder (src/ holds the patched ELMduino), minus any
+    # dash-specific files lying around in the repo copy.
+    shutil.copytree(sketch, sk, ignore=shutil.ignore_patterns(
+        "._*", ".DS_Store", "local_config.h", "boot_video_data.h", "CLAUDE.md", "build"))
+    for n in os.listdir(extra):
+        if n.startswith("._") or n == ".DS_Store":
+            continue
+        shutil.copy2(os.path.join(extra, n), os.path.join(sk, n))
+    with open(os.path.join(sk, "local_config.h"), "a", encoding="utf-8") as f:
+        f.write(f'\n// Added by hakari_unit.py build\n#define UNIT_ID "{unit_id}"\n')
+    bp = os.path.join(work, "build")
+    # Rewrite build-machine paths (they end up in error strings) so the
+    # published image doesn't carry the Mac's user name or folder layout.
+    # (The flag is split on spaces, so only space-free paths can be mapped.)
+    home = os.path.expanduser("~")
+    pm = f"-ffile-prefix-map={home}=~" if " " not in home else ""
+    props = [f"--build-property=compiler.c.extra_flags={pm}",
+             f"--build-property=compiler.cpp.extra_flags={pm}"] if pm else []
+    env = dict(os.environ, SOURCE_DATE_EPOCH=str(epoch))
+    r = subprocess.run([ACLI, "compile", "--fqbn", FQBN, "--build-path", bp, *props, sk],
+                       capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        print(r.stdout[-3000:], r.stderr[-3000:])
+        sys.exit("Compile failed; nothing published.")
+    return bp, next((l for l in r.stdout.splitlines() if l.startswith("Sketch uses")), "")
+
 def _sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -177,36 +249,28 @@ def cmd_build(a):
     sketch = os.path.abspath(a.sketch)
     version = _sketch_version(sketch)
     fp_before = _fingerprint(a.order, sketch)
+    # Reproducible builds: an image built from a commit can be rebuilt and checked
+    # later (`verify`). Uncommitted changes don't stop the build (flash_unit.sh's
+    # fingerprint gates still apply), but such an image can't be re-proved from git.
+    commit, changed = _source_state(sketch)
+    if changed:
+        print("NOTE: the sketch has uncommitted changes, so `verify` can't rebuild this image later:\n  "
+              + "\n  ".join(changed[:20]))
+    video = re.search(r"#define\s+BOOT_VIDEO_BYTES\s+(\d+)",
+                      open(os.path.join(extra, "boot_video_data.h"), encoding="utf-8", errors="replace").read(4096)) \
+        if os.path.exists(os.path.join(extra, "boot_video_data.h")) else None
+    video_bytes = int(video.group(1)) if video else 0
+    if video_bytes > VIDEO_MAX:
+        sys.exit(f"Boot video is {video_bytes} bytes, over the {VIDEO_MAX} byte budget.")
 
-    work = tempfile.mkdtemp(prefix="hakari-build-", dir=a.work)
+    work = a.work or os.path.join(tempfile.gettempdir(), "hakari-unit-build")
+    epoch = _git(sketch, "log", "-1", "--format=%ct") or "0"
+    lock = _lock(work)
     try:
+        bp, size_line = _compile(sketch, extra, rec["unit_id"], work, epoch)
         sk = os.path.join(work, "FourRunnerDash")
-        # The whole sketch folder (src/ holds the patched ELMduino), minus any
-        # dash-specific files lying around in the repo copy.
-        shutil.copytree(sketch, sk, ignore=shutil.ignore_patterns(
-            "._*", ".DS_Store", "local_config.h", "boot_video_data.h", "CLAUDE.md", "build"))
-        for n in os.listdir(extra):
-            if n.startswith("._") or n == ".DS_Store":
-                continue
-            shutil.copy2(os.path.join(extra, n), os.path.join(sk, n))
-        with open(os.path.join(sk, "local_config.h"), "a", encoding="utf-8") as f:
-            f.write(f'\n// Added by hakari_unit.py build\n#define UNIT_ID "{rec["unit_id"]}"\n')
-        bp = os.path.join(work, "build")
-        # Rewrite build-machine paths (they end up in error strings) so the
-        # published image doesn't carry the Mac's user name or folder layout.
-        # (The flag is split on spaces, so only space-free paths can be mapped;
-        # the scratch build folder doesn't show up in the image anyway.)
-        home = os.path.expanduser("~")
-        pm = f"-ffile-prefix-map={home}=~" if " " not in home else ""
-        props = [f"--build-property=compiler.c.extra_flags={pm}",
-                 f"--build-property=compiler.cpp.extra_flags={pm}"] if pm else []
-        r = subprocess.run([ACLI, "compile", "--fqbn", FQBN, "--build-path", bp, *props, sk],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print(r.stdout[-3000:], r.stderr[-3000:])
-            sys.exit("Compile failed; nothing published.")
-        size_line = next((l for l in r.stdout.splitlines() if l.startswith("Sketch uses")), "")
         print(size_line)
+        home = os.path.expanduser("~")
 
         app = os.path.join(bp, "FourRunnerDash.ino.bin")
         blob = open(app, "rb").read()
@@ -216,8 +280,10 @@ def cmd_build(a):
                 sys.exit(f"Built image is missing {needle!r}; nothing published.")
         if home.encode() in blob or b"/Users/" in blob:
             sys.exit("Built image still contains a local path; nothing published.")
-        if len(blob) > APP_SLOT:
-            sys.exit("Image is bigger than the app slot; nothing published.")
+        if len(blob) > APP_SLOT * APP_WARN:
+            # Not a refusal: anything that fits the slot flashes and updates fine. It means
+            # the next firmware feature may not fit beside this order's boot video.
+            print(f"WARNING: image uses {len(blob) / APP_SLOT:.1%} of the app slot ({(APP_SLOT - len(blob)) // 1024} KiB left).")
         profile = re.search(r'#define PROFILE_NAME "([^"]+)"', cfg_text)
         if not profile:
             inc = re.search(r'#include\s+"(profiles/[^"]+)"', cfg_text)
@@ -273,6 +339,18 @@ def cmd_build(a):
             man["previous"] = prev_manifest
         with open(cur_m, "w") as f:
             json.dump(man, f, indent=1)
+        # Private build record: what went in, what came out. The board test reads
+        # the expected identity from it; `verify` rebuilds from it and compares.
+        inputs = {n: _sha(os.path.join(extra, n)) for n in sorted(os.listdir(extra))
+                  if not n.startswith("._") and n != ".DS_Store"}
+        record = {"schema": 1, "unit": rec["unit_id"], "version": version, "profile": profile,
+                  "built": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "git": {"commit": commit, "dirty": bool(changed), "changed": changed[:50]},
+                  "source_date_epoch": int(epoch),
+                  "inputs": inputs, "toolchain": _toolchain(),
+                  "app_slot_pct": round(100 * len(blob) / APP_SLOT, 1), "boot_video_bytes": video_bytes,
+                  "parts": parts}
+        private_write(os.path.join(order_dir(units, a.order), "build.json"), json.dumps(record, indent=1))
         # Remove stale part files of older versions (not in manifest or prev/).
         keep = {p["file"] for p in parts} | {"manifest.json", "prev"}
         for n in os.listdir(dest):
@@ -285,7 +363,48 @@ def cmd_build(a):
         print(f"{a.order}: unit {rec['unit_id']} v{version} published to {dest}")
         print("Rebuild the site (build.py) and deploy to make it live.")
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        lock.close()
+
+def cmd_verify(a):
+    """Rebuild an order's image from the commit in its build record and compare
+    every part's SHA-256 with what was published. Publishes nothing."""
+    units = a.units or os.environ.get("HAKARI_UNITS") or os.path.expanduser("~/.hakari/units")
+    d = order_dir(units, a.order)
+    with open(os.path.join(d, "build.json")) as f:
+        b = json.load(f)
+    extra = os.path.join(d, "sketch-extra")
+    for n, h in b["inputs"].items():
+        if _sha(os.path.join(extra, n)) != h:
+            sys.exit(f"{n} has changed since the build; can't verify.")
+    if b["git"]["dirty"]:
+        sys.exit("That image was built from uncommitted changes, so it can't be rebuilt.")
+    repo = _git(os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--show-toplevel")
+    src = tempfile.mkdtemp(prefix="hakari-verify-")
+    try:
+        r = subprocess.run(f'git -C "{repo}" archive {b["git"]["commit"]} FourRunnerDash | tar -x -C "{src}"',
+                           shell=True, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"Can't read commit {b['git']['commit']}: {r.stderr.strip()}")
+        work = a.work or os.path.join(tempfile.gettempdir(), "hakari-unit-build")
+        lock = _lock(work)
+        try:
+            # same folder layout as build, so paths in the ELF match
+            bp, _ = _compile(os.path.join(src, "FourRunnerDash"), extra, b["unit"], work, b["source_date_epoch"])
+            bad = 0
+            for p in b["parts"]:
+                fn = dict((n, f) for n, _, f in PARTS)[p["name"]]
+                ok = _sha(os.path.join(bp, fn)) == p["sha256"]
+                bad += not ok
+                print(f"{p['name']:<11} {'same' if ok else 'DIFFERENT'}  {p['sha256'][:16]}")
+        finally:
+            lock.close()
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+    if bad:
+        print(f"NOT VERIFIED: {bad} part(s) differ from the rebuild of {b['git']['commit'][:10]}")
+    else:
+        print("VERIFIED: rebuilt from", b["git"]["commit"][:10], "byte for byte")
+    sys.exit(1 if bad else 0)
 
 def cmd_rotate(a):
     units, site = paths(a)
@@ -359,11 +478,13 @@ def main(argv=None):
     b.add_argument("--sketch", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "FourRunnerDash"))
     b.add_argument("--work", default=None, help="scratch folder for the build (default: system temp)")
     b.add_argument("--force-prev", action="store_true", help="keep the current files as 'previous' even at the same version")
+    v = sub.add_parser("verify"); v.add_argument("order")
+    v.add_argument("--work", default=None)
     sub.add_parser("list")
     sub.add_parser("check")
     a = ap.parse_args(argv)
     {"new": cmd_new, "build": cmd_build, "card": cmd_card, "rotate": cmd_rotate,
-     "list": cmd_list, "check": cmd_check}[a.cmd](a)
+     "list": cmd_list, "check": cmd_check, "verify": cmd_verify}[a.cmd](a)
 
 if __name__ == "__main__":
     main()

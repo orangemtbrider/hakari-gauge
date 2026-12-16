@@ -46,7 +46,8 @@ LIB="$HERE/build/lib"
 mkdir -p "$LIB"
 for f in Arduino_G.cpp Arduino_GFX.cpp Arduino_DataBus.cpp Arduino_TFT.cpp display/Arduino_ILI9341.cpp; do
   o="$LIB/${f:t:r}.o"
-  [[ -f "$o" && "$o" -nt "$HERE/stubs/Arduino.h" ]] || "${CXX[@]}" "${INC[@]}" -c "$GFX/$f" -o "$o"
+  # compiled to a temporary name, then renamed, so parallel builds never link a half-written file
+  [[ -f "$o" && "$o" -nt "$HERE/stubs/Arduino.h" ]] || { "${CXX[@]}" "${INC[@]}" -c "$GFX/$f" -o "$o.$$" && mv -f "$o.$$" "$o"; }
 done
 
 # A copy of the sketch with this profile picked (the real local_config.h is never used)
@@ -67,8 +68,24 @@ fi
 (( WIRED )) && printf '#define OBD_LINK OBD_LINK_WIRED\n#define WIRED_VBAT_PIN 1\n' >> "$B/FourRunnerDash/local_config.h"
 HOSTDEF=(-DHAKARI_HOST)
 (( KWP )) && HOSTDEF+=(-DSTRESS_TRUCK_CAN=0)
-~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=no_fs --preprocess "$B/FourRunnerDash" \
-  | grep -v '^#line' > "$B/sketch.cpp"
+# arduino-cli's preprocess (adds the prototypes) takes ~7 s, mostly idle. Its output is
+# cached, keyed by a hash of the whole sketch copy (local_config.h included, so profile,
+# wired and order builds never share a wrong copy) and the ESP32 core version. No lock:
+# each build writes its own temporary file and renames it into place in one step, so two
+# builds racing for the same key at worst both do the work.
+KEY=$( { cd "$B/FourRunnerDash" && find . -type f ! -name '._*' ! -name '.DS_Store' -print0 | LC_ALL=C sort -z | xargs -0 shasum
+         ls ~/.arduino-fourrunner/data/packages/esp32/hardware/esp32 2>/dev/null; } | shasum | cut -c1-16)
+PP="$HERE/build/pp/$KEY.cpp"; mkdir -p "${PP:h}"
+if [[ ! -s "$PP" ]]; then
+  # cached only if arduino-cli itself succeeded (pipefail), never a half-written copy
+  if ( setopt pipefail; ~/.arduino-fourrunner/acli compile --fqbn esp32:esp32:esp32:PartitionScheme=no_fs \
+         --preprocess "$B/FourRunnerDash" | grep -v '^#line' > "$PP.tmp.$$" ) && [[ -s "$PP.tmp.$$" ]]; then
+    mv -f "$PP.tmp.$$" "$PP"
+  fi
+  rm -f "$PP.tmp.$$"
+fi
+[[ -s "$PP" ]] || { echo "preprocess failed"; exit 1; }
+cp "$PP" "$B/sketch.cpp"
 cp "$HERE/stress.cpp" "$B/"
 "${CXX[@]}" "${SAN[@]}" "${INC[@]}" "${HOSTDEF[@]}" -I "$B/FourRunnerDash" -I "$B" -DPROFILE_NAME_SHORT="\"$PROFILE\"" -c "$B/stress.cpp" -o "$B/stress.o"
 # ELMduino: the sketch's own patched copy (FourRunnerDash/src/ELMduino), as on the board

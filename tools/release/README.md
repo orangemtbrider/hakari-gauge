@@ -54,3 +54,28 @@ and the simulator results. Add bench results to it afterwards:
 `tools/release/test_flash_unit.sh` checks all five gates and the record with a fake
 esptool (no board, no serial port). Give it a copy of `flash_unit.sh` with a gate
 removed and it must fail.
+
+## Build records, reproducible images and the bench test
+
+`build` warns when an image uses over 87% of the app slot (room left for new
+firmware code), refuses a boot video over 750 KiB, and writes a private `build.json` in the order folder: git
+commit (and whether the sketch had uncommitted changes), hashes of every
+sketch-extra file, toolchain, flash use and the SHA-256 of every part.
+
+Images are reproducible: the same commit and the same sketch-extra files give
+the same bytes. `verify <order>` rebuilds from the recorded commit (in a
+scratch folder, publishing nothing) and compares every part's SHA-256 with the
+record, so what is on a board can be proven to match the code in git (only
+for images built from a clean commit). Builds
+use a fixed folder in the temp directory, which also keeps compiled libraries:
+a unit build takes ~20 s instead of ~60 s.
+
+`hakari_boardtest.py` is the one bench test for every unit. It reads the
+identity the board must report from `build.json`:
+
+    python3 -I tools/release/hakari_boardtest.py --order ORDER --port /dev/cu.usbserial-XXXX --video
+    python3 -I tools/release/hakari_boardtest.py --order ORDER --replay saved-log.txt   # no board
+
+Each reset stops listening once the boot is confirmed (identity exact, one
+boot, the "Vehicle profile" line, boot video fps) instead of a fixed 12 s.
+
