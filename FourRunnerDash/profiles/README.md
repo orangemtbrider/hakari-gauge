@@ -18,6 +18,8 @@ You pick one in `FourRunnerDash/local_config.h`. That file isn't shared on GitHu
 
 Each profile file explains its choices and where they come from. A trans temp the truck doesn't answer just shows **N/A**; it never shows a made-up number.
 
+A profile turns "Yes" only with a real capture from that truck in `tools/stress/captures/`. The first gauge shipped for a "No" profile is the chance to get one: see `docs/continuous-improvement.md`.
+
 ## How to set up a dash
 
 1. Copy one of the templates below into `FourRunnerDash/local_config.h`.
