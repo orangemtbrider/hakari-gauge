@@ -31,10 +31,11 @@ for p in $PROFILES; do
   run $p transcheck transcheck &
   run $p thermolearn thermolearn &
   wait
-  for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
+  for c in 0 1 2 3 4 5 6 7 8 9 10 11; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
   [[ -z "$WIRED" ]] && run $p elmcrash elmcrash &   # adapter text faults: Bluetooth only
   run $p trip trip &
+  run $p power power &
   wait
 done
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap

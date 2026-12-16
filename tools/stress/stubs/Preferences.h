@@ -11,8 +11,18 @@ struct NvsItem { char type; std::vector<uint8_t> data; };   // type: U=u32 C=u8 
 struct NvsStore {
   std::map<std::string, NvsItem> items;
   std::map<std::string, long> writes, changedWrites;
+  // Power cut in the middle of the next byte-record write: only the first tearKeep bytes
+  // are new, the rest are what the slot held before (or zeros). Same length, so it still
+  // looks like a whole record. -1 = off.
+  long tearKeep = -1;
+  std::string lastTorn;
   void put(const char *k, char t, const void *d, size_t n) {
     std::vector<uint8_t> v((const uint8_t *)d, (const uint8_t *)d + n);
+    if (tearKeep >= 0 && t == 'Y') {
+      auto o = items.find(k);
+      for (size_t i = (size_t)tearKeep; i < n; i++) v[i] = (o != items.end() && i < o->second.data.size()) ? o->second.data[i] : 0;
+      tearKeep = -1; lastTorn = k;
+    }
     writes[k]++;
     auto it = items.find(k);
     if (it == items.end() || it->second.type != t || it->second.data != v) changedWrites[k]++;
