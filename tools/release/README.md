@@ -33,3 +33,24 @@ Typical order:
 
 Releasing a new version: bump `FW_VERSION` in the sketch, then `build` every
 order. Each unit keeps the version it replaces as "previous" for rollback.
+
+Flashing a customer's gauge (the only way):
+
+    tools/stress/verify_order.sh ORDER PROFILE    # full simulator suite on this exact source
+    python3 -I tools/release/hakari_unit.py build ORDER
+    tools/release/flash_unit.sh ORDER PORT [--first-board|--new-board]
+
+`flash_unit.sh` refuses unless all five gates pass: (1) the simulator passed on the
+source as it is now, (2) the published image was built from that source, (3) the
+board's MAC is this order's, (4) esptool verified every part as written, (5) every part
+read back from the board has the SHA-256 of the tested part. Then it writes a release
+record, `<units>/ORDER/release-<time>.json` (private): fingerprint, git commit, ESP32
+core, library and esptool versions, board MAC, every part's hash and read-back hash,
+and the simulator results. Add bench results to it afterwards:
+
+    python3 -I tools/release/release_record.py add-test ORDER boardtest-15 PASS --log board.log
+    python3 -I tools/release/release_record.py add-test ORDER soak-8min PASS --log soak.log
+
+`tools/release/test_flash_unit.sh` checks all five gates and the record with a fake
+esptool (no board, no serial port). Give it a copy of `flash_unit.sh` with a gate
+removed and it must fail.

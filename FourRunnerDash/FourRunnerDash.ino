@@ -75,10 +75,13 @@
 #else
 #include <BluetoothSerial.h>
 #endif
+#ifndef HAKARI_HOST
+#include <esp_core_dump.h>          // the core saves a dump to the coredump partition on a crash
+#endif
 
 // Firmware version: bump it for every release (shown on INFO and sent over USB
 // at power-on so the update page can tell which version a dash runs).
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
 
 // Unit ID: set per dash in local_config.h by the release script (letters and
 // digits, not secret). The update page checks it before flashing so one dash's
@@ -149,6 +152,16 @@
 #error "TOYOTA_EXT_AUTO_CHECK also tries TOYOTA_EXT_ALT_SHIFT bytes away: that byte must exist (0 or more)"
 #endif
 #include "trans_check.h"
+#include "saved_block.h"    // checked records in flash, with a last-good copy
+#include "power_guard.h"    // flash writes wait for steady power; reset log
+#include "obd_capture.h"    // "capture on": record truck traffic for replay (listens only)
+#ifndef HAKARI_HOST
+// power_guard.h maps reset reasons by number so it can run on the Mac: hold it to the real enum
+static_assert(ESP_RST_POWERON == RST_POWERON && ESP_RST_SW == RST_SW && ESP_RST_PANIC == RST_PANIC &&
+              ESP_RST_INT_WDT == RST_INT_WDT && ESP_RST_TASK_WDT == RST_TASK_WDT && ESP_RST_WDT == RST_WDT &&
+              ESP_RST_BROWNOUT == RST_BROWNOUT && ESP_RST_PWR_GLITCH == RST_PWR_GLITCH && ESP_RST_CPU_LOCKUP == RST_CPU_LOCKUP,
+              "reset reason numbers changed in this ESP32 core: update power_guard.h");
+#endif
 
 // Bluetooth name of the OBD adapter. Alex's VP11 (Android version) shows up as
 // "OBDII" (seen by the dash's own scan, 2026-12-06). If the exact name doesn't
@@ -479,6 +492,7 @@ wired::WiredElm obdLink(kPort, cPort, wiredVbat);
 BluetoothSerial SerialBT;
 #endif
 ELM327 elm;
+CaptureStream obdCap;              // between the ELM code and the link: passes everything through
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, TFT_MISO, HSPI);
 Arduino_GFX *gfx = new Arduino_ILI9341(bus, GFX_NOT_DEFINED, DISPLAY_ROTATION, DISPLAY_INVERT);
@@ -658,6 +672,21 @@ bool     recoveredFromFreeze = false;
 
 // Odometer estimate + oil reminder (saved in flash, survives power-off)
 Preferences prefs;
+// Multi-byte records are saved as checked records (saved_block.h): two slots each.
+// 1.0.0 saved them under the old keys (trL, trC, pidMask, thS), still read once if
+// no checked record exists yet. Single numbers stay plain NVS entries (NVS checks those).
+SavedBlock sbTripLast = SAVED_BLOCK("tLA", "tLB", 1);
+SavedBlock sbTripCur  = SAVED_BLOCK("tCA", "tCB", 1);
+SavedBlock sbPidMask  = SAVED_BLOCK("pmA", "pmB", 1);
+SavedBlock sbThermo   = SAVED_BLOCK("thA", "thB", 1);
+SavedBlock sbResets   = SAVED_BLOCK("rlA", "rlB", 1);
+SupplyGuard supply;                // truck battery readings: is it safe to write flash?
+bool     supplyHeld = false;       // routine saves are waiting for steady power
+uint16_t supplyHolds = 0;          // times they had to wait (since power-on)
+ResetLog resetLog;                 // why the board has restarted (saved)
+ResetKind bootKind = RK_POWERON;
+String   crashSummary;             // saved core dump at power-on ("" = none)
+bool     tripSaveWaiting = false;  // a trip save is waiting for steady power
 const uint32_t UNSET = 0xFFFFFFFF;
 double   odoM      = 0;          // estimated odometer, metres
 bool     odoKnown  = false;
@@ -1550,12 +1579,12 @@ float wiredVbat() {
   return NAN;
 #endif
 }
-Stream &obdStream() { return obdLink; }
+Stream &obdStream() { obdCap.link = &obdLink; obdCap.out = &Serial; obdCap.clock = []() -> uint32_t { return millis(); }; return obdCap; }
 bool linkUp()       { return true; }          // the cable is the link
 void linkDrop()     { obdLink.close(); }
 const uint16_t ELM_TIMEOUT_MS = 6000;         // a K-line search can take ~4 s
 #else
-Stream &obdStream() { return SerialBT; }
+Stream &obdStream() { obdCap.link = &SerialBT; obdCap.out = &Serial; obdCap.clock = []() -> uint32_t { return millis(); }; return obdCap; }
 bool linkUp()       { return SerialBT.connected(); }
 void linkDrop()     { SerialBT.disconnect(); }
 const uint16_t ELM_TIMEOUT_MS = 4000;
@@ -2244,13 +2273,18 @@ void loadMaint() {
   ledMode = (LedMode)constrain(prefs.getUChar("ledMode", LED_STATUS), 0, 2);
   unitF  = prefs.getBool("unitF", USE_FAHRENHEIT);    // first power-on: the build's defaults
   unitMi = prefs.getBool("unitMi", USE_MPH);
-  if (prefs.getBytesLength("pidMask") == sizeof(pidMask)) {
-    prefs.getBytes("pidMask", pidMask, sizeof(pidMask));
-    scanned = true;
+  uint32_t pm[3];
+  bool pmOk = sbExists(prefs, sbPidMask) ? sbLoad(prefs, sbPidMask, pm, sizeof pm) == (int)sizeof pm
+            : prefs.getBytesLength("pidMask") == sizeof pm && prefs.getBytes("pidMask", pm, sizeof pm) == sizeof pm;
+  if (pmOk) { memcpy(pidMask, pm, sizeof pm); scanned = true; }
+  int thLen = -1;
+  if (THERMO_OK_MAX_C > THERMO_OK_C) {
+    if (sbExists(prefs, sbThermo)) thLen = sbLoad(prefs, sbThermo, thSamples, sizeof thSamples);
+    else if (prefs.getBytesLength("thS") > 0 && prefs.getBytesLength("thS") <= THERMO_LEARN_TRIPS)
+      thLen = (int)prefs.getBytes("thS", thSamples, sizeof thSamples);
   }
-  size_t thLen = prefs.getBytesLength("thS");
-  if (THERMO_OK_MAX_C > THERMO_OK_C && thLen > 0 && thLen <= THERMO_LEARN_TRIPS) {
-    thCount = (uint8_t)prefs.getBytes("thS", thSamples, thLen);
+  if (thLen > 0 && thLen <= THERMO_LEARN_TRIPS) {
+    thCount = (uint8_t)thLen;
     uint8_t good = 0;                              // drop anything a sane trip couldn't give
     for (uint8_t i = 0; i < thCount; i++) if (thermoGoodSample(thSamples[i], THERMO_OK_C)) thSamples[good++] = thSamples[i];
     thCount = good;
@@ -2377,7 +2411,7 @@ void thermoLearnTrip() {
   thSampled = true;
   if (!thermoGoodSample(tripMaxCoolant, THERMO_OK_C)) return;
   thSamples[thCount++] = (uint8_t)lroundf(tripMaxCoolant);
-  prefs.putBytes("thS", thSamples, thCount);
+  sbSave(prefs, sbThermo, thSamples, thCount);
   thOkC = thermoThreshold(thSamples, thCount, THERMO_LEARN_TRIPS, THERMO_OK_C, THERMO_OK_MAX_C, THERMO_LEARN_MARGIN);
   Serial.printf("Thermostat sample %d/%d: %d C -> threshold %.0f C\n", thCount, THERMO_LEARN_TRIPS, thSamples[thCount - 1], thOkC);
 }
@@ -2386,7 +2420,8 @@ void thermoLearnTrip() {
 void resetThermoLearn() {
   thCount = 0;
   thOkC = THERMO_OK_C;
-  prefs.remove("thS");
+  sbRemove(prefs, sbThermo);
+  if (prefs.isKey("thS")) prefs.remove("thS");
 }
 
 // Save odometer every 500 m and heat every 60 s while driving. Keying off
@@ -2398,6 +2433,11 @@ bool stopSaved = false;            // this stop's save is done (cleared when mov
 void maybeSaveMaint() {
   bool stopped = rd[P_SPEED].valid && rd[P_SPEED].value < 1;
   if (!stopped) stopSaved = false;
+  // Battery low or jumping (cranking, a flat battery): wait. Nothing is lost; the
+  // unsaved distance, heat and this stop's save go through at the next steady reading.
+  if (!supply.steady(millis())) { if (!supplyHeld && supplyHolds < 0xFFFF) supplyHolds++; supplyHeld = true; return; }
+  supplyHeld = false;
+  if (tripSaveWaiting) tripSaveNow();
   bool newStop = stopped && !stopSaved;
   if (newStop) stopSaved = true;
   if (odoKnown) {
@@ -2422,11 +2462,12 @@ bool tripWorthKeeping(const TripSum &t) {
   return t.driveSec >= 60 || t.distM >= 500 || t.warnCount > 0 || t.codeCount > 0;
 }
 
-// A saved record from flash: right size and version, temps that make sense
-bool tripLoad(const char *key, TripSum &t) {
-  if (prefs.getBytesLength(key) != sizeof(TripSum)) return false;
-  prefs.getBytes(key, &t, sizeof(TripSum));
-  if (t.ver != TRIP_SUM_VER) return false;
+// A saved record from flash: the checked record if one was ever saved (newest good
+// copy), else 1.0.0's key; right size and version, temps that make sense
+bool tripLoad(SavedBlock &b, const char *oldKey, TripSum &t) {
+  bool ok = sbExists(prefs, b) ? sbLoad(prefs, b, &t, sizeof t) == (int)sizeof t
+          : prefs.getBytesLength(oldKey) == sizeof t && prefs.getBytes(oldKey, &t, sizeof t) == sizeof t;
+  if (!ok || t.ver != TRIP_SUM_VER) return false;
   if (!isfinite(t.maxCoolant) || t.maxCoolant < -60 || t.maxCoolant > 200) t.maxCoolant = NO_TEMP;
   if (!isfinite(t.maxTrans)   || t.maxTrans   < -60 || t.maxTrans   > 200) t.maxTrans   = NO_TEMP;
   t.firstCode[sizeof(t.firstCode) - 1] = 0;
@@ -2445,12 +2486,13 @@ void tripStart() {
 // Power-on: the trip that was running when power went becomes the last trip
 void loadTripSum() {
   TripSum t;
-  tripLastValid = tripLoad("trL", tripLast);
-  if (tripLoad("trC", t) && tripWorthKeeping(t)) {
+  tripLastValid = tripLoad(sbTripLast, "trL", tripLast);
+  if (tripLoad(sbTripCur, "trC", t) && tripWorthKeeping(t)) {
     tripLast = t;
     tripLastValid = true;
-    prefs.putBytes("trL", &tripLast, sizeof(TripSum));
+    sbSave(prefs, sbTripLast, &tripLast, sizeof(TripSum));
   }
+  sbRemove(prefs, sbTripCur);
   if (prefs.isKey("trC")) prefs.remove("trC");
   tripStart();
 }
@@ -2466,10 +2508,13 @@ void tripRefresh() {
   }
 }
 
-// Saved now: a new kind of warning, or codes found (rare, and worth keeping)
+// Saved now: a new kind of warning, or codes found (rare, and worth keeping).
+// Battery low or jumping: saved at the next steady reading instead (maybeSaveMaint).
 void tripSaveNow() {
   tripRefresh();
-  prefs.putBytes("trC", &tripCur, sizeof(TripSum));
+  if (!supply.steady(millis())) { tripSaveWaiting = true; return; }
+  tripSaveWaiting = false;
+  sbSave(prefs, sbTripCur, &tripCur, sizeof(TripSum));
   tripDirty = false;
   tripSavedMs = millis();
 }
@@ -2489,9 +2534,10 @@ void tripEnd() {
   if (tripWorthKeeping(tripCur)) {
     tripLast = tripCur;
     tripLastValid = true;
-    prefs.putBytes("trL", &tripLast, sizeof(TripSum));
+    sbSave(prefs, sbTripLast, &tripLast, sizeof(TripSum));   // key off: saved whatever the battery reads (two copies cover a cut)
   }
-  if (prefs.isKey("trC")) prefs.remove("trC");
+  sbRemove(prefs, sbTripCur);
+  tripSaveWaiting = false;
   tripStart();
   if (page == PAGE_TRIP) drawPage(true);
 }
@@ -3099,6 +3145,7 @@ String ffLine() {
 // within 0.2 V (a running alternator reads well above 13 V). Captured once per
 // power-on. Charging voltage = latest reading after 30 s of the engine running.
 void updateBattery(float v) {
+  supply.feed(v, millis());
   // Engine off = a fresh RPM reading under 100, or no ECU reply at all yet
   // (before the K-line link is up). An old RPM value doesn't count.
   bool engineOff = rd[P_RPM].valid ? rd[P_RPM].value < 100 : !ecuSeen;
@@ -3182,7 +3229,7 @@ void doScan() {
     bool changed = !scanned || memcmp(pidMask, m, sizeof(m)) != 0;
     memcpy(pidMask, m, sizeof(m));
     scanned = true;
-    if (changed) prefs.putBytes("pidMask", pidMask, sizeof(pidMask));   // write flash only on a change
+    if (changed) sbSave(prefs, sbPidMask, pidMask, sizeof(pidMask));   // write flash only on a change
     infoMsg = "Scan done.";
   } else {
     infoMsg = "Scan failed. Key ON? Try again.";
@@ -3223,7 +3270,9 @@ void drawInfoPage(bool force) {
   String rep  = scanned ? String(have) + " of " + String(total) : String("not scanned");
 
   String units = String(unitF ? "F" : "C") + ", " + (unitMi ? "MPH" : "KM/H");
-  String sig = batt + "|" + chg + "|" + scr + "|" + ldr + "|" + rep + "|" + infoMsg + "|" + units;
+  uint16_t rc;
+  String rst  = resetText(rc);
+  String sig = batt + "|" + chg + "|" + scr + "|" + ldr + "|" + rep + "|" + infoMsg + "|" + units + "|" + rst + "|" + crashSummary;
   if (!force && sig == shownInfoSig) return;
   shownInfoSig = sig;
   lastInfoDraw = millis();
@@ -3231,18 +3280,24 @@ void drawInfoPage(bool force) {
   int top = HEADER_H + 4, bottom = SCREEN_H - NAV_H - 4;
   gfx->fillRect(0, top, SCREEN_W, bottom - top, C_BG);
   maintRow(top + 2,   "BATTERY AT KEY-ON",   batt, bc);
-  maintRow(top + 20,  "CHARGING",            chg,  C_TEXT);
-  maintRow(top + 38,  "SCREEN",              scr,  C_TEXT);
-  maintRow(top + 56,  "LIGHT (0 = BRIGHT)",  ldr,  C_TEXT);
-  maintRow(top + 74,  "SPEED CORRECTION",    spd,  C_TEXT);
-  maintRow(top + 92,  "TRUCK REPORTS",       rep,  C_TEXT);
-  maintRow(top + 110, "FIRMWARE / UNIT",     String(FW_VERSION) + " " + UNIT_ID, C_DIM);
+  maintRow(top + 18,  "CHARGING",            chg,  C_TEXT);
+  maintRow(top + 34,  "SCREEN",              scr,  C_TEXT);
+  maintRow(top + 50,  "LIGHT (0 = BRIGHT)",  ldr,  C_TEXT);
+  maintRow(top + 66,  "SPEED CORRECTION",    spd,  C_TEXT);
+  maintRow(top + 82,  "TRUCK REPORTS",       rep,  C_TEXT);
+  maintRow(top + 98,  "RESTARTS",            rst,  rc);
+  maintRow(top + 114, "FIRMWARE / UNIT",     String(FW_VERSION) + " " + UNIT_ID, C_DIM);
 
   int by = bottom - 36, bw = (SCREEN_W - 20) / 4;
   gfx->setTextSize(1);
   gfx->setCursor(8, by - 14);
   gfx->setTextColor(C_DIM, C_BG);
-  gfx->print(infoMsg.length() ? infoMsg : (scanned ? sum : String("Battery: wait ~20 s at key-on before starting.")));
+  if (!infoMsg.length() && crashSummary.length()) {      // a crash was saved: say so until it's read and cleared
+    gfx->setTextColor(C_WARN, C_BG);
+    gfx->print("Crash saved. For support: USB, send \"diag\".");
+  } else {
+    gfx->print(infoMsg.length() ? infoMsg : (scanned ? sum : String("Battery: wait ~20 s at key-on before starting.")));
+  }
 
   // Four buttons: SCREEN MODE, LED MODE, UNITS (each shows its setting), SCAN TRUCK
   const char *btn[4] = { "SCREEN MODE", "LED MODE", "UNITS", "SCAN TRUCK" };
@@ -3975,6 +4030,8 @@ void setup() {
                          why == ESP_RST_WDT || why == ESP_RST_PANIC);
 
   loadMaint();
+  logReset(why);
+  readCrashDump();
   resetReadings();
   Serial.printf("Vehicle profile: %s\n", PROFILE_NAME);
   if (recoveredFromFreeze) {
@@ -3989,6 +4046,73 @@ void setup() {
 #endif
     splash("Starting...", "");
   }
+}
+
+// Reset log: one more start of this kind, saved (checked record). A bad record = start over.
+void logReset(esp_reset_reason_t why) {
+  bootKind = resetKindOf((int)why);
+  if (sbLoad(prefs, sbResets, &resetLog, sizeof resetLog) != (int)sizeof resetLog) memset(&resetLog, 0, sizeof resetLog);
+  resetLogAdd(resetLog, bootKind);
+  sbSave(prefs, sbResets, &resetLog, sizeof resetLog);
+  Serial.printf("Start: %s (reset reason %d), start %u, brownouts %u, freezes %u, crashes %u\n", RESET_KIND_NAMES[bootKind], (int)why,
+                resetLog.boots, resetLog.count[RK_BROWNOUT], resetLog.count[RK_FREEZE], resetLog.count[RK_CRASH]);
+}
+
+// A crash left a core dump in flash (the ESP32 core writes it; nothing here does): keep its
+// summary for INFO and "diag". The dump stays until "crash clear" (or the next crash).
+void readCrashDump() {
+  crashSummary = "";
+#ifndef HAKARI_HOST
+  if (esp_core_dump_image_check() != ESP_OK) return;
+  esp_core_dump_summary_t *cs = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
+  if (cs && esp_core_dump_get_summary(cs) == ESP_OK) {
+    char b[200];
+    cs->exc_task[sizeof(cs->exc_task) - 1] = 0;
+    int n = snprintf(b, sizeof b, "task=%s pc=0x%08lx bt=", cs->exc_task, (unsigned long)cs->exc_pc);
+    for (uint32_t i = 0; i < cs->exc_bt_info.depth && i < 8 && n > 0 && n < (int)sizeof b; i++)
+      n += snprintf(b + n, sizeof b - n, "%s0x%08lx", i ? "," : "", (unsigned long)cs->exc_bt_info.bt[i]);
+    // Which build crashed: first 8 hex of its ELF's SHA-256 (crash_report.py refuses a different ELF)
+    if (n > 0 && n < (int)sizeof b) snprintf(b + n, sizeof b - n, " elf=%.8s", (const char *)cs->app_elf_sha256);
+    crashSummary = b;
+  } else {
+    crashSummary = "saved (summary unreadable)";
+  }
+  free(cs);
+#endif
+}
+
+// Restarts line for INFO: "12 OK", or the kinds that shouldn't happen ("2 POWER DIP, 1 CRASH");
+// shortened ("PWR2 CRS1") if that doesn't fit next to the label
+String resetText(uint16_t &c) {
+  const ResetKind show[3] = { RK_BROWNOUT, RK_FREEZE, RK_CRASH };
+  const char *full[3] = { "POWER DIP", "FREEZE", "CRASH" }, *abbr[3] = { "PWR", "FRZ", "CRS" };
+  String a = "", b = "";
+  for (int i = 0; i < 3; i++) {
+    uint16_t n = resetLog.count[show[i]];
+    if (!n) continue;
+    String ns = n > 99 ? String("99+") : String(n);
+    a += (a.length() ? ", " : "") + ns + " " + full[i];
+    b += (b.length() ? " " : "") + String(abbr[i]) + ns;
+  }
+  if (!a.length()) { c = C_TEXT; return String(resetLog.boots) + " OK"; }
+  c = C_WARN;
+  return textW(a, 2) <= SCREEN_W - 80 ? a : b;
+}
+
+// "diag" over USB: everything a bench check or a support call needs, one key=value per line
+void printDiag() {
+  printIdentity();
+  Serial.printf("DIAG start=%s starts=%u", RESET_KIND_NAMES[bootKind], resetLog.boots);
+  for (int k = 0; k < RK_COUNT; k++) Serial.printf(" %s=%u", RESET_KIND_NAMES[k], resetLog.count[k]);
+  Serial.printf("\nDIAG last=");
+  for (int i = 0; i < RESET_LOG_LAST; i++) {
+    int j = (resetLog.head + RESET_LOG_LAST - 1 - i) % RESET_LOG_LAST;
+    if (i >= resetLog.boots) break;
+    Serial.printf("%s%s", i ? "," : "", RESET_KIND_NAMES[resetLog.last[j] < RK_COUNT ? resetLog.last[j] : RK_OTHER]);
+  }
+  Serial.printf("\nDIAG supply_holds=%u held_now=%d last_v=%.2f\n", supplyHolds, supplyHeld ? 1 : 0, isnan(supply.last) ? 0.0f : supply.last);
+  Serial.printf("DIAG crash=%s\n", crashSummary.length() ? crashSummary.c_str() : "none");
+  Serial.printf("DIAG flash_records_bad=%u\n", sbTripLast.bad + sbTripCur.bad + sbPidMask.bad + sbThermo.bad + sbResets.bad);
 }
 
 // One line the update page looks for. Read-only: it reports, it changes nothing.
@@ -4007,6 +4131,21 @@ void serialCommands() {
     line.trim();
     if (line.equalsIgnoreCase("version")) {
       printIdentity();
+    } else if (line.equalsIgnoreCase("diag")) {
+      printDiag();
+    } else if (line.equalsIgnoreCase("capture on")) {
+      // Header for docs/obd-capture-format.md; fill in profile (the file name)/truck/adapter when saving
+      Serial.printf("# hakari-capture 1\n# profile: \n# profile-name: %s\n# fw: %s\n# truck: \n# adapter: \n# source: real truck\n", PROFILE_NAME, FW_VERSION);
+      obdCap.start(true);
+    } else if (line.equalsIgnoreCase("capture off")) {
+      obdCap.start(false);
+      Serial.println("# capture off");
+    } else if (line.equalsIgnoreCase("crash clear")) {
+#ifndef HAKARI_HOST
+      esp_core_dump_image_erase();
+#endif
+      crashSummary = "";
+      Serial.println("DIAG crash=none (cleared)");
     } else if (line.equalsIgnoreCase("rainbow")) {
       Serial.println("LED: one rainbow cycle");
       uint32_t t0 = millis();

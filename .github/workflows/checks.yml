@@ -1,0 +1,49 @@
+# Checks every pull request (and main) on the public repo: the host unit tests and the
+# quick stress suite (every vehicle profile, every scenario, ASan + UBSan). The same
+# scripts Alex runs on his Mac; nothing here can reach a board or a customer's data.
+# Proposal to make this a required check: docs/proposals/2026-12-15-required-ci-check.md
+name: checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit-tests:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host unit tests (tests/run_tests.sh, incl. tools/test)
+        run: zsh tests/run_tests.sh
+  stress-quick:
+    runs-on: macos-15
+    # ~30 min on an 8-core Mac (2026-12-16, every profile); GitHub's macOS runners have
+    # 3 cores, so allow several times that. Time the first real run and tighten this.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install arduino-cli
+        run: brew install arduino-cli
+      - name: Cache the ESP32 core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino-fourrunner/data
+            ~/.arduino-fourrunner/user
+          key: arduino-esp32-3.3.13-gfx-1.7.0-xpt-1.4-v1
+      - name: Toolchain (same versions as the Mac)
+        run: zsh tools/ci/setup_toolchain.sh
+      - name: Quick stress suite (tools/stress/run_all.sh quick)
+        run: zsh tools/stress/run_all.sh quick
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-results
+          path: tools/stress/build/results/*.txt
+          retention-days: 14

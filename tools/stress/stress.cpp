@@ -13,6 +13,9 @@
 //     values                   alarm hysteresis, trend, fuel economy edge cases
 //     nvs      --case N         start-up with missing / wrong / nonsense saved values
 //     render   OUTDIR           extreme values on every page, saved as PPM
+//     power                     crank dip at a stop, power cut mid-save, brownout restart
+//     replay   FILE             a recorded capture (docs/obd-capture-format.md) answers the dash
+//     record   FILE --minutes N the dash's own recorder ("capture on") against the fake truck
 //   common: --seed N  --start-ms N (clock at power-on)  --log FILE (serial output)
 // Prints one RESULT line per check: PASS, FAIL (with the first example) or INFO.
 #include "sketch.cpp"
@@ -404,6 +407,96 @@ static std::string junk(const std::string &c, const std::string &good) {
   return s;
 }
 
+// ---- replay: a recorded capture answers instead of the fake truck ----
+struct RepAns { int lat; std::string text; bool timeout; };
+struct Replay {
+  bool on = false;
+  std::map<std::string, std::vector<RepAns>> by;
+  std::map<std::string, size_t> next;
+  std::vector<std::string> expects;
+  std::string source;
+  double spanS = 0;
+  long lines = 0, unknown = 0;
+};
+static Replay rp;
+static bool unescapeReply(const std::string &s, std::string &o) {
+  o.clear();
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] != '\\') { if ((unsigned char)s[i] < 32 || (unsigned char)s[i] > 126) return false; o += s[i]; continue; }
+    if (++i >= s.size()) return false;
+    if (s[i] == 'r') o += '\r'; else if (s[i] == 'n') o += '\n'; else if (s[i] == '\\') o += '\\';
+    else if (s[i] == 'x' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+      o += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2;
+    } else return false;
+  }
+  return true;
+}
+// Reads a capture; on a problem sets err to "line N: what" and returns false (nothing guessed)
+static bool loadCapture(const char *path, std::string &err) {
+  FILE *f = fopen(path, "r");
+  if (!f) { err = std::string("can't open ") + path; return false; }
+  char buf[8192]; int n = 0; double t0 = -1, t1 = 0; bool sawProfile = false;
+  while (fgets(buf, sizeof buf, f)) {
+    n++;
+    std::string l(buf);
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+    if (n == 1) { if (l != "# hakari-capture 1") { err = "line 1: not a capture (first line must be '# hakari-capture 1')"; fclose(f); return false; } continue; }
+    if (l.empty()) continue;
+    if (l[0] == '#') {
+      if (l.rfind("# expect:", 0) == 0) rp.expects.push_back(l.substr(9 + (l.size() > 9 && l[9] == ' ')));
+      if (l.rfind("# source:", 0) == 0) rp.source = l.substr(9);
+      if (l.rfind("# profile:", 0) == 0) {          // a capture only replays on the profile it was recorded on
+        std::string pf = l.substr(10); while (!pf.empty() && pf[0] == ' ') pf.erase(0, 1);
+        while (!pf.empty() && pf.back() == ' ') pf.pop_back();
+        if (pf != PROFILE_NAME_SHORT) { err = fmt("line %d: recorded on profile '%s', this build is '%s'", n, pf.c_str(), PROFILE_NAME_SHORT); fclose(f); return false; }
+        sawProfile = true;
+      }
+      continue;
+    }
+    std::vector<std::string> fld; size_t a = 0;
+    for (size_t b; (b = l.find('\t', a)) != std::string::npos; a = b + 1) fld.push_back(l.substr(a, b - a));
+    fld.push_back(l.substr(a));
+    if (fld.size() != 5) { err = fmt("line %d: %zu fields, want 5 (t_ms, command, latency_ms, reply, flags)", n, fld.size()); fclose(f); return false; }
+    char *e1, *e2;
+    double t = strtod(fld[0].c_str(), &e1); long lat = strtol(fld[2].c_str(), &e2, 10);
+    bool cmdOk = !fld[1].empty() && fld[1].size() <= 20;
+    for (char c : fld[1]) if (!(isdigit((unsigned char)c) || isupper((unsigned char)c) || c == '@')) cmdOk = false;
+    std::string reply;
+    if (fld[0].empty() || *e1 || fld[2].empty() || *e2 || lat < 0 || lat > 120000) { err = fmt("line %d: time or latency isn't a number", n); fclose(f); return false; }
+    if (!cmdOk) { err = fmt("line %d: command '%s' isn't one", n, fld[1].c_str()); fclose(f); return false; }
+    if (!unescapeReply(fld[3], reply)) { err = fmt("line %d: reply has a raw control byte or a bad escape", n); fclose(f); return false; }
+    if (fld[4] == "truncated") { err = fmt("line %d: the recorder cut this exchange off (too long to record whole); delete the line or record again", n); fclose(f); return false; }
+    if (!fld[4].empty() && fld[4] != "timeout") { err = fmt("line %d: unknown flag '%s'", n, fld[4].c_str()); fclose(f); return false; }
+    rp.by[fld[1]].push_back({ (int)lat, reply, fld[4] == "timeout" });
+    if (t0 < 0) t0 = t;
+    t1 = t;
+    rp.lines++;
+  }
+  fclose(f);
+  if (n == 0) { err = "line 1: empty file"; return false; }
+  if (!rp.lines) { err = "no exchanges in the capture"; return false; }
+  if (!sawProfile) { err = "header: no '# profile:' line (the profile file the gauge ran, e.g. gx460)"; return false; }
+  rp.spanS = (t1 - t0) / 1000;
+  return true;
+}
+static std::string answer(const std::string &c, int &latencyMs);
+// The next recorded reply to this command. false = the truck said nothing (timeout).
+static bool replayAnswer(const std::string &cmd, int &lat, std::string &text) {
+  auto it = rp.by.find(cmd);
+  if (cmd.rfind("AT", 0) == 0 && it != rp.by.end()) { int l; answer(cmd, l); }   // adapter state (header, spaces) as the dash set it
+  if (it == rp.by.end()) {
+    bool at = cmd.rfind("AT", 0) == 0;
+    if (at && cmd != "ATRV") { text = answer(cmd, lat); return true; }   // the adapter's own behaviour, not truck data
+    rp.unknown++; lat = 40; text = at ? "?" : "NO DATA";                 // the truck's data we don't have
+    return true;
+  }
+  size_t &i = rp.next[cmd];
+  const RepAns &a = it->second[i % it->second.size()];
+  i++;
+  lat = a.lat; text = a.text;
+  return !a.timeout;
+}
+
 static std::string lastCmd, lastReply;
 static void queueOut(const std::string &s, int latencyMs, bool prompt = true) {
   lastReply = s + (prompt ? "\r\r>" : "");
@@ -427,6 +520,15 @@ void fakeBtWrite(uint8_t c) {
     for (char ch : injectOnce) ad.out.push_back({ t, ch });
     ad.out.push_back({ t, '>' });
     injectOnce.clear();
+    return;
+  }
+  if (rp.on) {                                       // replay: the capture answers, exactly as recorded
+    int lat; std::string t;
+    if (!replayAnswer(cmd, lat, t)) return;
+    lastReply = t + ">";
+    uint64_t at = simUs + (uint64_t)lat * 1000;
+    for (char ch : t) ad.out.push_back({ at, ch });
+    ad.out.push_back({ at, '>' });
     return;
   }
   int lat; std::string a = answer(cmd, lat);
@@ -859,6 +961,7 @@ static bool recovers(double within, const char *why) {
 
 static void bootDash() {
   memset(sim::fb, 0, sizeof sim::fb);
+  supply = SupplyGuard(); supplyHolds = 0; supplyHeld = false; tripSaveWaiting = false;   // RAM starts fresh on a restart
   lastFeedUs = simUs;
   setup();
 }
@@ -1029,6 +1132,7 @@ static void scnRollover() {
   pass("rollover: polling continues after the wrap");
 }
 
+static void expect(bool ok, const char *name, const std::string &detail);
 static void scnValues() {
   bootDash();
   keyOn();
@@ -1100,8 +1204,21 @@ static void scnValues() {
   // Regression for finding L1: about one save per stop (300 stops) plus one a minute
   if (w1 - w0 > 800) fail("flash: at most one save per stop in stop-and-go (L1)", fmt("%ld writes in 1 h", w1 - w0));
   else pass("flash: at most one save per stop in stop-and-go (L1)");
+  // Alarm hysteresis and staleness, straight on the engine temp's alarm level:
+  // starts at the threshold, holds until 2 C back, and a reading that went stale drops it
+  Reading keep = rd[P_COOLANT];
+  auto lv = [&](float v, bool valid) { rd[P_COOLANT].valid = valid; rd[P_COOLANT].value = v; return alarmLevel(P_COOLANT); };
+  rd[P_COOLANT].alarmLatch = 0;
+  int a0 = lv(COOLANT_WARN_C - 1, true), a1 = lv(COOLANT_WARN_C + 1, true), a2 = lv(COOLANT_WARN_C - 1, true), a3 = lv(COOLANT_WARN_C - 2.5f, true);
+  expect(a0 == 0 && a1 == 1 && a2 == 1 && a3 == 0, "alarm: starts at the threshold, holds 2 C back, then clears",
+         fmt("levels %d %d %d %d", a0, a1, a2, a3));
+  int b1 = lv(COOLANT_WARN_C + 1, true), b2 = lv(COOLANT_WARN_C + 1, false), b3 = lv(COOLANT_WARN_C - 1, true);
+  expect(b1 == 1 && b2 == 0 && b3 == 0, "alarm: a reading that went stale drops its alarm",
+         fmt("levels %d %d %d", b1, b2, b3));
+  rd[P_COOLANT] = keep;
 }
 
+static long nvsWritesOf(const char *k);
 static void scnNvs(int c) {
   // Start-up with what flash might hold after a power cut, a downgrade or a bug
   switch (c) {
@@ -1113,13 +1230,41 @@ static void scnNvs(int c) {
     case 5: { Preferences p; p.putUInt("odoM", 5000000); p.putUInt("oilAtM", 9000000); break; }    // last oil after the odometer
     case 6: { Preferences p; uint8_t z[12] = { 0 }; p.putBytes("pidMask", z, 12); break; }          // scan said: nothing supported
     case 7: { Preferences p; std::string s(4000, 'A'); p.putString("obdAddr", s.c_str()); break; }  // huge string
+    // Checked records (saved_block.h)
+    case 8: { Preferences p; SavedBlock b = SAVED_BLOCK("tLA", "tLB", 1); TripSum t; tripClear(t);   // newest slot torn but
+              t.driveSec = 600; t.warnCount = 1; sbSave(p, b, &t, sizeof t);                         // the right length: the
+              t.driveSec = 900; t.warnCount = 2; nvs.tearKeep = 10; sbSave(p, b, &t, sizeof t); break; }   // older copy is used
+    case 9: { Preferences p; uint32_t m[3] = { 0xBE1FA813u, 0x8007E011u, 0xFED00000u }; SavedBlock b = SAVED_BLOCK("pmA", "pmB", 1);
+              sbSave(p, b, m, sizeof m); sbSave(p, b, m, sizeof m);
+              nvs.items["pmA"].data[7] ^= 0x01; nvs.items["pmB"].data[12] ^= 0x80;                    // both bad: not scanned,
+              p.putBytes("pidMask", m, sizeof m); break; }                                            // and 1.0.0's key not used
+    case 10: { Preferences p; TripSum t; tripClear(t); t.driveSec = 1234; t.warnCount = 3;            // 1.0.0 flash: old keys only
+               p.putBytes("trL", &t, sizeof t); uint32_t m[3] = { 0xBE1FA813u, 0x8007E011u, 0xFED00000u };
+               p.putBytes("pidMask", m, sizeof m); uint8_t th[3] = { 90, 91, 92 }; p.putBytes("thS", th, 3); break; }
+    case 11: { Preferences p; SavedBlock b = SAVED_BLOCK("rlA", "rlB", 1);                           // reset log full of junk
+               std::vector<uint8_t> junk(sizeof(ResetLog) + SB_HDR + SB_TAIL, 0xFF); nvs.items["rlA"] = { 'Y', junk };
+               (void)b; (void)p; break; }
   }
   bootDash();
+  bool scannedAtBoot = scanned; uint32_t pm0AtBoot = pidMask[0];
   keyOn();
   recovers(150, fmt("nvs case %d", c).c_str());
   for (int pg = 0; pg < PAGE_COUNT; pg++) { tapAt(nowS() + 0.1, pg * (SCREEN_W / PAGE_COUNT) + (SCREEN_W / PAGE_COUNT) / 2, 226); runFor(3); }
   runFor(120);
   info(fmt("nvs case %d: odoM=%.0f oilAtM=%u heatSec=%u dim=%d led=%d scanned=%d", c, odoM, oilAtM, heatSec, (int)dimMode, (int)ledMode, scanned));
+  if (c == 8) expect(tripLastValid && tripLast.driveSec == 600 && tripLast.warnCount == 1 && sbTripLast.bad == 1,
+                     "nvs: a torn record that still looks whole is caught; the older copy is used",
+                     fmt("valid %d drive %u count %d bad %d", tripLastValid, tripLast.driveSec, tripLast.warnCount, sbTripLast.bad));
+  if (c == 9) expect(!scannedAtBoot && sbPidMask.bad == 2, "nvs: both copies bad = defaults, not 1.0.0's out-of-date key",
+                     fmt("scanned at boot %d bad %d", scannedAtBoot, sbPidMask.bad));
+  if (c == 10) {
+    expect(tripLastValid && tripLast.driveSec == 1234 && tripLast.warnCount == 3, "nvs: 1.0.0's saved trip is kept after the update",
+           fmt("valid %d drive %u count %d", tripLastValid, tripLast.driveSec, tripLast.warnCount));
+    expect(scannedAtBoot && pm0AtBoot == 0xBE1FA813u && (THERMO_OK_MAX_C <= THERMO_OK_C || thCount == 3), "nvs: 1.0.0's PID mask and thermostat samples are kept after the update",
+           fmt("scanned %d mask0 %08X samples %d", scannedAtBoot, pm0AtBoot, thCount));
+  }
+  if (c == 11) expect(resetLog.boots == 1 && sbResets.bad == 1, "nvs: a junk reset log starts over, not garbage",
+                      fmt("boots %u bad %d", resetLog.boots, sbResets.bad));
   pass(fmt("nvs: case %d starts, connects and shows every page", c));
 }
 
@@ -1491,11 +1636,18 @@ static void scnTrip(const char *dir) {
   truck.ambient = 15;
   tripPowerOn();
   page = PAGE_TRIP; fullRedraw();
-  long w0 = nvsWritesOf("trC");
+  long w0 = nvsWritesOf("tCA") + nvsWritesOf("tCB");
   runFor(5 * 60);
   truck.force[P_COOLANT] = COOLANT_WARN_C + 3;              // engine warning
   if (TRANS_SOURCE != TRANS_NONE) truck.force[P_TRANS] = TRANS_WARN_C + 4;
-  runFor(4 * 60);
+  int warnT = 0, warnC = 0;                                  // just past warning: a warning, not critical
+  runFor(4 * 60, [&]() { warnT = std::max(warnT, rd[P_TRANS].valid ? alarmLevel(P_TRANS) : 0);
+                         warnC = std::max(warnC, rd[P_COOLANT].valid ? alarmLevel(P_COOLANT) : 0); });
+  truck.force[P_COOLANT] = COOLANT_CRIT_C + 3;              // then past critical
+  if (TRANS_SOURCE != TRANS_NONE) truck.force[P_TRANS] = TRANS_CRIT_C + 3;
+  int critT = 0, critC = 0;
+  runFor(2 * 60, [&]() { critT = std::max(critT, rd[P_TRANS].valid ? alarmLevel(P_TRANS) : 0);
+                         critC = std::max(critC, rd[P_COOLANT].valid ? alarmLevel(P_COOLANT) : 0); });
   truck.force.erase(P_COOLANT); truck.force.erase(P_TRANS);
   runFor(14 * 60);                                         // the auto code check runs in here
   drawTripPage(true);
@@ -1505,11 +1657,18 @@ static void scnTrip(const char *dir) {
   if (TRANS_SOURCE != TRANS_NONE)
     tripExpect((tripCur.warnMask & TW_TRANS) && tripCur.maxTrans >= TRANS_WARN_C, "trip: trans warning and max",
            fmt("mask 0x%02x max %.0f", tripCur.warnMask, tripCur.maxTrans));
+  tripExpect(warnC == 1, "trip: engine just past warning is a warning", fmt("level %d", warnC));
+  if (TRANS_SOURCE != TRANS_NONE) tripExpect(warnT == 1, "trip: trans just past warning is a warning", fmt("level %d", warnT));
+  tripExpect(critC == 2 && (tripCur.warnMask & TW_COOLANT_CRIT), "trip: engine past critical alarms as critical",
+         fmt("level %d mask 0x%02x", critC, tripCur.warnMask));
+  if (TRANS_SOURCE != TRANS_NONE)
+    tripExpect(critT == 2 && (tripCur.warnMask & TW_TRANS_CRIT), "trip: trans past critical alarms as critical",
+           fmt("level %d mask 0x%02x", critT, tripCur.warnMask));
   tripExpect(tripCur.maxCoolant >= COOLANT_WARN_C, "trip: hottest engine temp kept", fmt("max %.0f", tripCur.maxCoolant));
   tripExpect(tripCur.codeCount >= 1 && std::string(tripCur.firstCode) == "P0420", "trip: codes found by the background check",
          fmt("count %d first '%s'", tripCur.codeCount, tripCur.firstCode));
-  long w = nvsWritesOf("trC") - w0;
-  tripExpect(w > 0 && w < 80, "trip: saved at stops and warnings, not every second", fmt("%ld writes in 23 min", w));
+  long w = nvsWritesOf("tCA") + nvsWritesOf("tCB") - w0;
+  tripExpect(w > 0 && w < 80, "trip: saved at stops and warnings, not every second", fmt("%ld writes in 25 min", w));
   // Power lost mid-trip: at the next power-on that trip is the last trip
   TripSum was = tripCur;
   tripPowerOn();
@@ -1529,10 +1688,21 @@ static void scnTrip(const char *dir) {
   page = PAGE_TRIP; fullRedraw(); runFor(60);
   if (strcmp(dir, ".")) { savePPM((std::string(dir) + "/trip_both.ppm").c_str()); }
   pass("trip: TRIP page draws through key off and on");
-  // Garbage in flash: wrong size or version is ignored, not shown
-  nvs.items["trL"] = { 'Y', std::vector<uint8_t>(5, 0xAB) };
+  // Garbage in flash: a record that fails its checks is ignored, not shown. Newest copy bad:
+  // the older one is used. Both bad: nothing (and not 1.0.0's out-of-date key either).
+  TripSum keep = tripLast;
+  tripPowerOn();                                            // saves nothing new to "last trip"
+  const char *newest = sbTripLast.slot == 1 ? "tLB" : "tLA", *older = sbTripLast.slot == 1 ? "tLA" : "tLB";
+  bool hadOlder = nvs.items.count(older) > 0;
+  nvs.items[newest].data[8] ^= 0x10;                        // one bit in the data: right size, wrong contents
   tripPowerOn();
-  tripExpect(!tripLastValid, "trip: a bad saved record is ignored", "tripLastValid after a 5-byte record");
+  tripExpect(!hadOlder || (tripLastValid && sbTripLast.bad == 1), "trip: a corrupted newest record falls back to the older copy",
+         fmt("valid %d bad %d older %d", tripLastValid, sbTripLast.bad, hadOlder));
+  nvs.items["trL"] = { 'Y', std::vector<uint8_t>((const uint8_t *)&keep, (const uint8_t *)&keep + sizeof keep) };   // 1.0.0's key, valid
+  nvs.items["tLA"] = { 'Y', std::vector<uint8_t>(5, 0xAB) };
+  nvs.items["tLB"] = { 'Y', std::vector<uint8_t>(sizeof(TripSum) + SB_HDR + SB_TAIL, 0x48) };
+  tripPowerOn();
+  tripExpect(!tripLastValid, "trip: a bad saved record is ignored", "tripLastValid with both records bad");
 }
 
 static void scnRender(const char *dir) {
@@ -1571,6 +1741,142 @@ static void scnRender(const char *dir) {
 #ifdef STRESS_ASAN
 extern "C" void __sanitizer_set_death_callback(void (*)(void));
 #endif
+// Car power: a crank dip at a stop holds routine saves until the battery reads steady (and
+// they go through after); a power cut in the middle of a save leaves the previous copy,
+// which the next start uses; a brownout restart is counted and the count is kept.
+static long routineWrites() { return nvsWritesOf("odoM") + nvsWritesOf("heatS") + nvsWritesOf("tCA") + nvsWritesOf("tCB"); }
+static void scnPower() {
+  truck.ambient = 20;
+  { Preferences p; p.putUInt("odoM", 250000000u); p.putUInt("oilAtM", 247000000u); }
+  bootDash(); keyOn();
+  if (!recovers(120, "first connect")) return;
+  truck.force[P_SPEED] = 95; runFor(6 * 60);                // driving: a trip worth keeping
+  // 1) Stop, then the battery dips (crank) with a warning starting at the same time
+  savedOdoM = (uint32_t)odoM - 200;                         // 200 m since the last save: the stop must save it
+  truck.force[P_SPEED] = 0; truck.force[P_VOLTS] = 9.4f;
+  long wPrev = routineWrites(), heldWrites = 0; bool sawLow = false, tripWaited = false;
+  runFor(60, [&]() {
+    long w = routineWrites();
+    bool low = rd[P_VOLTS].valid && rd[P_VOLTS].value < SUPPLY_MIN_V;   // judged from the reading, not the guard
+    if (low) { sawLow = true; heldWrites += w - wPrev; }
+    if (tripSaveWaiting) tripWaited = true;
+    wPrev = w;
+  });
+  expect(sawLow && supplyHeld && supplyHolds > 0, "power: the crank dip holds routine saves",
+         fmt("saw low %d held %d holds %u last %.1f V", sawLow, supplyHeld, supplyHolds, supply.last));
+  expect(heldWrites == 0, "power: no routine flash writes while the battery is low or jumping", fmt("%ld writes during the dip", heldWrites));
+  expect(tripWaited, "power: a trip save during the dip waits", "tripSaveWaiting never set (no warning during the dip?)");
+  // 2) Battery back (engine running, 14 V): the held saves go through
+  truck.force.erase(P_VOLTS);
+  runFor(60);
+  expect(!supplyHeld && odoM - savedOdoM < 10 && !tripSaveWaiting, "power: held saves go through once the battery is steady",
+         fmt("held %d unsaved %.0f m trip waiting %d", supplyHeld, odoM - savedOdoM, tripSaveWaiting));
+  // 3) Power cut in the middle of a trip save
+  truck.force[P_SPEED] = 95; runFor(20);
+  tripSaveNow();                                            // a clean save
+  TripSum before = tripCur;
+  runFor(30);                                               // 30 s more driving, no stops
+  nvs.tearKeep = 12;                                        // cut after the header and 7 bytes
+  tripSaveNow();
+  std::string torn = nvs.lastTorn;
+  truck.force.clear();
+  driveMs = 0; bootDash(); keyOn(); recovers(120, "after the power cut");
+  expect(torn == "tCA" || torn == "tCB", "power: the cut hit a trip record", "torn: '" + torn + "'");
+  expect(tripLastValid && tripLast.driveSec == before.driveSec && tripLast.warnCount == before.warnCount && sbTripCur.bad == 1,
+         "power: a save cut off mid-write is caught; the previous copy becomes the last trip",
+         fmt("valid %d drive %u (before %u) count %d (before %d) bad %d", tripLastValid, tripLast.driveSec, before.driveSec,
+             tripLast.warnCount, before.warnCount, sbTripCur.bad));
+  // 4) Brownout restart: counted, kept across later restarts, shown on INFO
+  uint16_t bo = resetLog.count[RK_BROWNOUT], boots = resetLog.boots;
+  simResetReason = ESP_RST_BROWNOUT; bootDash();
+  expect(bootKind == RK_BROWNOUT && resetLog.count[RK_BROWNOUT] == bo + 1, "power: a brownout restart is counted",
+         fmt("kind %d count %u (was %u)", (int)bootKind, resetLog.count[RK_BROWNOUT], bo));
+  simResetReason = ESP_RST_POWERON; bootDash();
+  uint16_t rc; String rt = resetText(rc);
+  expect(resetLog.count[RK_BROWNOUT] == bo + 1 && resetLog.boots == boots + 2 && rt.indexOf("POWER DIP") >= 0 && rc == C_WARN,
+         "power: the brownout count survives a restart and shows on INFO",
+         fmt("count %u boots %u (was %u) text '%s'", resetLog.count[RK_BROWNOUT], resetLog.boots, boots, rt.c_str()));
+  keyOn(); recovers(120, "after the brownout");
+  page = PAGE_INFO; fullRedraw(); runFor(5);
+  pass("power: INFO page draws with the restart count");
+}
+
+// Replay a capture: the always-on checks run, plus the capture's own expectations.
+static PidId expectPid(const std::string &n) { return n == "TRANS" ? P_TRANS : n == "COOLANT" ? P_COOLANT : P_COUNT; }
+static void scnReplay(const char *path) {
+#if OBD_LINK == OBD_LINK_WIRED
+  fail("replay: runs on the Bluetooth build", "this is the wired build"); return;
+#endif
+  std::string err;
+  if (!loadCapture(path, err)) { fail("replay: the capture file is well-formed", err); return; }
+  pass("replay: the capture file is well-formed");
+  struct Ex { std::string kind; PidId id; float lo, hi; };
+  std::vector<Ex> ex;
+  for (auto &e : rp.expects) {
+    char k[32] = "", n[32] = ""; float lo = 0, hi = 0;
+    if (sscanf(e.c_str(), "range %31s %f %f", n, &lo, &hi) == 3 && expectPid(n) != P_COUNT) ex.push_back({ "range", expectPid(n), lo, hi });
+    else if (sscanf(e.c_str(), "%31s", k) == 1 && (!strcmp(k, "no-alarm") || !strcmp(k, "trans-shown"))) ex.push_back({ k, P_COUNT, 0, 0 });
+    else { fail("replay: every expectation is understood", "'" + e + "'"); return; }
+  }
+  honestTruck = false;                       // the fake truck's model isn't the truck here
+  rp.on = true;
+  bootDash(); keyOn();
+  bool transSeen = false;
+  runFor(std::max(120.0, rp.spanS + 60), [&]() {
+    if (rd[P_TRANS].valid) transSeen = true;
+    for (auto &x : ex) {
+      if (x.kind == "range" && rd[x.id].valid && (rd[x.id].value < x.lo || rd[x.id].value > x.hi))
+        fail("replay: shown values stay in the capture's expected range", fmt("%s %.1f outside %.0f..%.0f", LABELS[x.id], rd[x.id].value, x.lo, x.hi));
+      if (x.kind == "no-alarm")
+        for (PidId id : { P_TRANS, P_COOLANT })
+          if (rd[id].valid && levelFor(id, rd[id].value, 1) > 0) fail("replay: no alarm (the truck wasn't hot)", fmt("%s %.1f", LABELS[id], rd[id].value));
+    }
+  });
+  for (auto &x : ex) {
+    if (x.kind == "range") pass("replay: shown values stay in the capture's expected range");
+    if (x.kind == "no-alarm") pass("replay: no alarm (the truck wasn't hot)");
+    if (x.kind == "trans-shown") expect(transSeen, "replay: trans temp is shown", "trans never valid");
+  }
+  info(fmt("replay: %ld exchanges, %zu commands, %ld requests the capture had no answer for; source:%s",
+           rp.lines, rp.by.size(), rp.unknown, rp.source.c_str()));
+  pass("replay: runs the whole capture without faults");
+}
+
+// Record with the dash's own recorder ("capture on" over USB) against the fake truck.
+// Output is marked "source: simulator": it is for testing replay, never a truck's data.
+static void scnRecord(const char *out, double minutes) {
+  std::string tmp = std::string(out) + ".serial";
+  serialLog = fopen(tmp.c_str(), "w");
+  if (!serialLog) { fail("record: output file", tmp); return; }
+  truck.ambient = 18;
+  bootDash();
+  for (char c : std::string("capture on\n")) serialIn.push_back(c);
+  keyOn(); recovers(120, "record start");
+  float lo[2] = { 999, 999 }, hi[2] = { -999, -999 }; bool alarm = false;
+  runFor(minutes * 60, [&]() {
+    PidId ids[2] = { P_TRANS, P_COOLANT };
+    for (int k = 0; k < 2; k++) if (rd[ids[k]].valid) {
+      lo[k] = std::min(lo[k], rd[ids[k]].value); hi[k] = std::max(hi[k], rd[ids[k]].value);
+      if (levelFor(ids[k], rd[ids[k]].value, 1) > 0) alarm = true;
+    }
+  });
+  for (char c : std::string("capture off\n")) serialIn.push_back(c);
+  runFor(1);
+  fclose(serialLog); serialLog = nullptr;
+  FILE *in = fopen(tmp.c_str(), "r"), *o = fopen(out, "w");
+  fprintf(o, "# hakari-capture 1\n# profile: %s\n# truck: none (the stress harness's fake truck)\n# adapter: fake ELM327 (tools/stress)\n"
+             "# source: simulator, tools/stress record (NOT a real truck: for testing replay only)\n", PROFILE_NAME_SHORT);
+  if (lo[1] < hi[1]) fprintf(o, "# expect: range COOLANT %.0f %.0f\n", floorf(lo[1]) - 1, ceilf(hi[1]) + 1);
+  if (TRANS_SOURCE != TRANS_NONE && lo[0] < hi[0]) fprintf(o, "# expect: range TRANS %.0f %.0f\n", floorf(lo[0]) - 1, ceilf(hi[0]) + 1);
+  if (!alarm) fprintf(o, "# expect: no-alarm\n");
+  if (TRANS_SOURCE != TRANS_NONE && hi[0] > -999) fprintf(o, "# expect: trans-shown\n");
+  char line[8192]; long n = 0;
+  while (fgets(line, sizeof line, in)) if (!strncmp(line, "CAP\t", 4)) { fputs(line + 4, o); n++; }
+  fclose(in); fclose(o); remove(tmp.c_str());
+  expect(n > 100, "record: the dash's recorder captured the exchanges", fmt("%ld lines", n));
+  info(fmt("record: %ld exchanges in %.0f min -> %s", n, minutes, out));
+}
+
 static void onDeath() {
   std::string r;
   for (unsigned char ch : lastReply) r += (ch >= 32 && ch < 127) ? std::string(1, ch) : fmt("\\x%02x", ch);
@@ -1581,7 +1887,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn|power|replay FILE|record FILE [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -1609,6 +1915,9 @@ int main(int argc, char **argv) {
   else if (scn == "trip") scnTrip(out);
   else if (scn == "transcheck") scnTransCheck();
   else if (scn == "thermolearn") scnThermoLearn();
+  else if (scn == "power") scnPower();
+  else if (scn == "replay") scnReplay(out);
+  else if (scn == "record") scnRecord(out, n < 0 ? 10 : n);
   else { fprintf(stderr, "unknown scenario\n"); return 2; }
   if (scn == "drive") {
     nvsReport(drivingS / 3600);

@@ -233,6 +233,15 @@ def cmd_build(a):
             sys.exit("Source changed while building; nothing published. Build again.")
         with open(os.path.join(order_dir(units, a.order), "built-from.txt"), "w") as f:
             f.write(f"{fp} {_sha(app)} {version}\n")
+        # Keep the ELF: crash_report.py needs it to turn a saved crash's addresses into
+        # function names. Kept beside the site, never inside it (it isn't published).
+        elf = os.path.join(bp, "FourRunnerDash.ino.elf")
+        elf_dir = os.path.join(os.environ.get("HAKARI_ELF_DIR", "/Volumes/TOSHIBA EXT/Hakari Gauge/elf"), a.order)
+        try:
+            os.makedirs(elf_dir, exist_ok=True)
+            shutil.copy2(elf, os.path.join(elf_dir, f"FourRunnerDash-{version}-{_sha(elf)[:8]}.elf"))
+        except OSError as e:
+            print(f"warning: ELF not kept ({e}); decoding a crash from this build needs the same build again")
 
         dest = os.path.join(site, "u", folder_for(rec["key"]))
         # Keep the release being replaced as "previous" (one step back).

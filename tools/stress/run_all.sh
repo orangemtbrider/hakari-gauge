@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Runs the whole stress suite: every scenario on every vehicle profile.
 #   tools/stress/run_all.sh [quick] [wired]
-#     quick  shorter runs (~5 min), for after a change
+#     quick  shorter runs, for after a change (~30 min for every profile on an 8-core Mac)
 #     wired  the wired build (K-line + CAN fake trucks) instead of Bluetooth
 # Writes tools/stress/build/results[_wired]/*.txt and prints a summary. Exit code 1 if
 # any check FAILs that isn't a known, reported finding (see KNOWN below).
@@ -31,12 +31,22 @@ for p in $PROFILES; do
   run $p transcheck transcheck &
   run $p thermolearn thermolearn &
   wait
-  for c in 0 1 2 3 4 5 6 7; do run $p nvs$c nvs --case $c & done
+  for c in 0 1 2 3 4 5 6 7 8 9 10 11; do run $p nvs$c nvs --case $c & done
   mkdir -p "$R/render"; run $p render render "$R/render" &
   [[ -z "$WIRED" ]] && run $p elmcrash elmcrash &   # adapter text faults: Bluetooth only
   run $p trip trip &
+  run $p power power &
   wait
 done
+# Record and replay (Bluetooth: the recorder sits on the adapter link): the round trip on
+# gx470, then every real capture in tools/stress/captures on the profile it names
+if [[ -z "$WIRED" ]]; then
+  zsh "$HERE/test_replay.sh" gx470 > "$R/gx470__replaytest.txt" 2>&1
+  for c in "$HERE"/captures/*.cap.txt(N); do
+    cprof=$(sed -n 's/^# profile: *\([^ ]*\).*/\1/p' "$c" | head -1)
+    run ${cprof:-unknown} replay_${c:t:r} replay "$c"
+  done
+fi
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap
 # 2003-04 trucks (ISO/KWP, trans via mode 01 PID B4) on the TOYOTA_EXT profiles:
 # the trans self-check and the connection faults, against a K-line truck
