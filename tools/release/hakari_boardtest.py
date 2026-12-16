@@ -32,7 +32,9 @@ DONE = re.compile(r"Vehicle profile: [^\r\n]+\r?\n")
 
 
 def expected_identity(a):
-    if a.expect:
+    if a.expect is not None:
+        if not a.expect.strip().startswith("HAKARI fw="):
+            sys.exit('--expect must be the whole identity line, e.g. "HAKARI fw=1.1.0 unit=ABC123 profile=..."')
         return a.expect.strip()
     units = a.units or os.environ.get("HAKARI_UNITS") or os.path.expanduser("~/.hakari/units")
     p = os.path.join(units, a.order, "build.json")
