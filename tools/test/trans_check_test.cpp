@@ -49,6 +49,17 @@ int main() {
   CHECK(extSanitize(EXT_L0) == EXT_L0 && extSanitize(EXT_L1) == EXT_L1 && extSanitize(EXT_FAILED) == EXT_FAILED);
   CHECK(extSanitize(7) == EXT_UNCHECKED && extSanitize(EXT_UNCHECKED) == EXT_UNCHECKED);
 
+  // Unconfirmed layout (TRANS?): a reading is shown only if it is a believable trans temp
+  CHECK(extUnconfPlausible(85, -40, 215, true, 80, 110));     // near coolant: shown
+  CHECK(extUnconfPlausible(115, -40, 215, true, 80, 110));    // 35 above coolant: still shown
+  CHECK(!extUnconfPlausible(116, -40, 215, true, 80, 110));   // further above coolant: hidden
+  CHECK(extUnconfPlausible(20, -40, 215, true, 80, 110));     // low always passes
+  CHECK(extUnconfPlausible(100, -40, 215, false, NAN, 110));  // no coolant reading: below warning shown
+  CHECK(!extUnconfPlausible(110, -40, 215, false, NAN, 110)); // no coolant reading: at warning hidden
+  CHECK(!extUnconfPlausible(180, -40, 215, false, NAN, 110)); // no coolant reading: can't raise an alarm
+  CHECK(!extUnconfPlausible(NAN, -40, 215, true, 80, 110));
+  CHECK(!extUnconfPlausible(-41, -40, 215, true, 80, 110) && !extUnconfPlausible(216, -40, 215, true, 80, 110));
+
   printf("%d of %d checks passed\n", runs - fails, runs);
   return fails ? 1 : 0;
 }

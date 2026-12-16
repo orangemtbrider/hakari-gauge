@@ -1131,6 +1131,7 @@ static void scnRollover() {
   pass("rollover: polling continues after the wrap");
 }
 
+static void expect(bool ok, const char *name, const std::string &detail);
 static void scnValues() {
   bootDash();
   keyOn();
@@ -1202,9 +1203,20 @@ static void scnValues() {
   // Regression for finding L1: about one save per stop (300 stops) plus one a minute
   if (w1 - w0 > 800) fail("flash: at most one save per stop in stop-and-go (L1)", fmt("%ld writes in 1 h", w1 - w0));
   else pass("flash: at most one save per stop in stop-and-go (L1)");
+  // Alarm hysteresis and staleness, straight on the engine temp's alarm level:
+  // starts at the threshold, holds until 2 C back, and a reading that went stale drops it
+  Reading keep = rd[P_COOLANT];
+  auto lv = [&](float v, bool valid) { rd[P_COOLANT].valid = valid; rd[P_COOLANT].value = v; return alarmLevel(P_COOLANT); };
+  rd[P_COOLANT].alarmLatch = 0;
+  int a0 = lv(COOLANT_WARN_C - 1, true), a1 = lv(COOLANT_WARN_C + 1, true), a2 = lv(COOLANT_WARN_C - 1, true), a3 = lv(COOLANT_WARN_C - 2.5f, true);
+  expect(a0 == 0 && a1 == 1 && a2 == 1 && a3 == 0, "alarm: starts at the threshold, holds 2 C back, then clears",
+         fmt("levels %d %d %d %d", a0, a1, a2, a3));
+  int b1 = lv(COOLANT_WARN_C + 1, true), b2 = lv(COOLANT_WARN_C + 1, false), b3 = lv(COOLANT_WARN_C - 1, true);
+  expect(b1 == 1 && b2 == 0 && b3 == 0, "alarm: a reading that went stale drops its alarm",
+         fmt("levels %d %d %d", b1, b2, b3));
+  rd[P_COOLANT] = keep;
 }
 
-static void expect(bool ok, const char *name, const std::string &detail);
 static long nvsWritesOf(const char *k);
 static void scnNvs(int c) {
   // Start-up with what flash might hold after a power cut, a downgrade or a bug
@@ -1627,7 +1639,14 @@ static void scnTrip(const char *dir) {
   runFor(5 * 60);
   truck.force[P_COOLANT] = COOLANT_WARN_C + 3;              // engine warning
   if (TRANS_SOURCE != TRANS_NONE) truck.force[P_TRANS] = TRANS_WARN_C + 4;
-  runFor(4 * 60);
+  int warnT = 0, warnC = 0;                                  // just past warning: a warning, not critical
+  runFor(4 * 60, [&]() { warnT = std::max(warnT, rd[P_TRANS].valid ? alarmLevel(P_TRANS) : 0);
+                         warnC = std::max(warnC, rd[P_COOLANT].valid ? alarmLevel(P_COOLANT) : 0); });
+  truck.force[P_COOLANT] = COOLANT_CRIT_C + 3;              // then past critical
+  if (TRANS_SOURCE != TRANS_NONE) truck.force[P_TRANS] = TRANS_CRIT_C + 3;
+  int critT = 0, critC = 0;
+  runFor(2 * 60, [&]() { critT = std::max(critT, rd[P_TRANS].valid ? alarmLevel(P_TRANS) : 0);
+                         critC = std::max(critC, rd[P_COOLANT].valid ? alarmLevel(P_COOLANT) : 0); });
   truck.force.erase(P_COOLANT); truck.force.erase(P_TRANS);
   runFor(14 * 60);                                         // the auto code check runs in here
   drawTripPage(true);
@@ -1637,11 +1656,18 @@ static void scnTrip(const char *dir) {
   if (TRANS_SOURCE != TRANS_NONE)
     tripExpect((tripCur.warnMask & TW_TRANS) && tripCur.maxTrans >= TRANS_WARN_C, "trip: trans warning and max",
            fmt("mask 0x%02x max %.0f", tripCur.warnMask, tripCur.maxTrans));
+  tripExpect(warnC == 1, "trip: engine just past warning is a warning", fmt("level %d", warnC));
+  if (TRANS_SOURCE != TRANS_NONE) tripExpect(warnT == 1, "trip: trans just past warning is a warning", fmt("level %d", warnT));
+  tripExpect(critC == 2 && (tripCur.warnMask & TW_COOLANT_CRIT), "trip: engine past critical alarms as critical",
+         fmt("level %d mask 0x%02x", critC, tripCur.warnMask));
+  if (TRANS_SOURCE != TRANS_NONE)
+    tripExpect(critT == 2 && (tripCur.warnMask & TW_TRANS_CRIT), "trip: trans past critical alarms as critical",
+           fmt("level %d mask 0x%02x", critT, tripCur.warnMask));
   tripExpect(tripCur.maxCoolant >= COOLANT_WARN_C, "trip: hottest engine temp kept", fmt("max %.0f", tripCur.maxCoolant));
   tripExpect(tripCur.codeCount >= 1 && std::string(tripCur.firstCode) == "P0420", "trip: codes found by the background check",
          fmt("count %d first '%s'", tripCur.codeCount, tripCur.firstCode));
   long w = nvsWritesOf("tCA") + nvsWritesOf("tCB") - w0;
-  tripExpect(w > 0 && w < 80, "trip: saved at stops and warnings, not every second", fmt("%ld writes in 23 min", w));
+  tripExpect(w > 0 && w < 80, "trip: saved at stops and warnings, not every second", fmt("%ld writes in 25 min", w));
   // Power lost mid-trip: at the next power-on that trip is the last trip
   TripSum was = tripCur;
   tripPowerOn();
