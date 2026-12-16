@@ -51,6 +51,7 @@ For wired, the adapter's faults mean: unplugged / out of range = the OBD wires a
 | `render OUTDIR` | Extreme values on every page, saved as PPM pictures |
 | `transcheck` | Trans self-check on TOYOTA_EXT profiles (build with `kwp` for a 2003–04 B4 truck): a cold start confirms the reading, switches to a truck using one byte earlier (21D9 only), fails to N/A + badge (no alarm) on a truck neither fits, recovers, survives a reboot, and a warm start decides nothing |
 | `thermolearn` | Learned thermostat threshold: manual value until 8 good trips, learned and capped at the range top, catches a truck stuck below its normal level, frozen after, failing trips aren't samples, never below the manual, a towing outlier doesn't move it, survives a reboot. Profiles without `THERMO_OK_MAX_C`: unchanged plain check |
+| `link` | The link to the adapter: the next request goes out within 6 ms of a reply (Bluetooth), the km count stays within 0.5% of the truck's true distance with 5% of replies lost, a late reply glued in front of the speed isn't read as it, a speed that stops coming shows `--` within 3 s (or 3 usual gaps), and (Bluetooth) the adapter rebooting with the link up, STOPPED replies and a slow Bluetooth drop (link looks up 20 s). Also checks `diag` prints the heap and the longest loop pass |
 | `elmcrash` | Regression test for finding E1: malformed and 256-character multi-line replies must not crash ELMduino |
 
 Common options: `--seed N`, `--start-ms N` (the clock at power-on), `--log FILE` (the dash's serial output).

@@ -58,6 +58,7 @@ static void load(const char *path) {
 // ---- Sample truck state for each screen ---------------------------------
 static void setReading(PidId id, float v) {
   rd[id].value = v; rd[id].valid = true; rd[id].unsupported = false; rd[id].alarmLatch = 0;
+  rd[id].lastGoodMs = millis();                 // fresh, or speed and RPM would show "--" (overdue)
 }
 
 static void baseState() {

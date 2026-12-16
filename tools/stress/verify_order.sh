@@ -35,6 +35,7 @@ run transcheck $B transcheck &
 run thermolearn $B thermolearn &
 run trip $B trip &
 run power $B power &
+run link $B link &
 for c in 0 1 2 3 4 5 6 7 8 9 10 11; do run nvs$c $B nvs --case $c & done
 run heap ${B}_plain drive --days 4 &
 wait

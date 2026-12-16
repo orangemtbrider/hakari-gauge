@@ -35,6 +35,7 @@ class __FlashStringHelper;
 #define constrain(a, lo, hi) ((a) < (lo) ? (lo) : ((a) > (hi) ? (hi) : (a)))
 
 uint32_t millis();                       // the simulator sets the clock
+inline unsigned long micros() { return millis() * 1000UL; }
 inline void delay(uint32_t) {}
 inline void yield() {}
 inline void pinMode(int, int) {}
@@ -45,6 +46,13 @@ inline void analogSetPinAttenuation(int, int) {}
 inline void tone(int, int, int = 0) {}
 inline bool ledcAttach(int, int, int) { return true; }
 inline void ledcWrite(int, int) {}
+// ESP.getFreeHeap() and friends (diag): fixed numbers on the Mac
+struct EspStub {
+  uint32_t getFreeHeap() { return 150000; }
+  uint32_t getMinFreeHeap() { return 120000; }
+  uint32_t getMaxAllocHeap() { return 100000; }
+};
+static EspStub ESP;
 inline long map(long x, long a, long b, long c, long d) { return (x - a) * (d - c) / (b - a) + c; }
 
 // Stream as in the real core: what the dash hands to ELMduino

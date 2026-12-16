@@ -526,6 +526,7 @@ struct Reading {
   uint8_t  oddCount;     // out-of-range replies in a row (2 in a row are believed)
   uint32_t lastTryMs;
   uint32_t lastGoodMs;
+  uint16_t gapMs;        // usual time between good readings (smoothed), for showing "--" early
   int8_t   alarmLatch;   // alarm level with hysteresis
   String   shownText;    // what's currently drawn, to avoid flicker
   int      shownLevel;   // alarm level currently drawn
@@ -604,6 +605,21 @@ enum ConnState { CS_BT_CONNECTING, CS_ELM_INIT, CS_RUNNING };
 ConnState conn = CS_BT_CONNECTING;
 bool     ecuSeen = false;          // at least one successful ECU reply since connect
 uint8_t  consecutiveFails = 0;
+// The adapter itself, not the truck: replies that never came (timeout, STOPPED, too
+// long) and replies that came but read as nothing, each counted in a row. A long run
+// of either, or a reply that shows the adapter restarted (its command echoed back,
+// or its "ELM327" banner), sets the adapter up again. NO DATA and bus errors are
+// answers: the adapter is fine, the truck is quiet.
+uint8_t  adapterQuietRun = 0, adapterJunkRun = 0;
+const uint8_t ADAPTER_QUIET_LIMIT = 3;   // 3 timeouts in a row (~12 s on Bluetooth)
+const uint8_t ADAPTER_JUNK_LIMIT  = 8;   // 8 unreadable replies in a row
+uint16_t adapterRestarts = 0;            // since power-on (diag)
+bool     adapterChecked = false;         // the adapter answered its own command since the ECU last failed
+bool     adapterProbe = false;           // ask the adapter (ATRV) next: is it the adapter or the ECU that's quiet?
+const char *sentCmd = "";                // the command in flight, to spot an echo
+uint32_t loopMaxUs = 0, loopLastUs = 0;  // longest time between two running loop passes (diag)
+bool     quietReinit = false;            // setting the adapter up again mid-drive: no splash, no beep
+uint32_t lastBlockEndMs = 0, lastBlockLenMs = 0;   // the last blocking code job (speed/RPM "--" ignores it)
 uint32_t lastEcuOkMs = 0;          // last good ECU reading
 uint32_t lastConnAttempt = 0;
 
@@ -888,9 +904,23 @@ int alarmLevel(PidId id) {
   return lvl;
 }
 
+// Speed and RPM change fast, so an old one misleads sooner: "--" once one is overdue
+// by 3 of its usual gaps (at least FAST_STALE_MS), not STALE_MS. Display only: the
+// reading stays valid for everything else until expireReadings drops it.
+const uint32_t FAST_STALE_MS = 3000;
+bool overdue(PidId id) {
+  if (id != P_SPEED && id != P_RPM) return false;
+  uint32_t limit = 3UL * rd[id].gapMs;
+  if (limit < FAST_STALE_MS) limit = FAST_STALE_MS;
+  uint32_t age = millis() - rd[id].lastGoodMs;
+  // A blocking code job since that reading (no polling meanwhile) doesn't make it overdue
+  if ((int32_t)(lastBlockEndMs - rd[id].lastGoodMs) > 0) age = age > lastBlockLenMs ? age - lastBlockLenMs : 0;
+  return age > limit;
+}
+
 String formatValue(PidId id) {
   if (rd[id].unsupported || !onTruck(id)) return "N/A";
-  if (!rd[id].valid)      return "--";
+  if (!rd[id].valid || overdue(id)) return "--";
   float v = rd[id].value;
   char buf[16];
   switch (id) {
@@ -1372,6 +1402,7 @@ void updateStatus() {
   if (conn == CS_BT_CONNECTING)      { s = OBD_LINK == OBD_LINK_WIRED ? "STARTING..." : "BT CONNECTING...";   c = C_WARN; }
   else if (conn == CS_ELM_INIT)      { s = OBD_LINK == OBD_LINK_WIRED ? "OBD INIT..." : "ADAPTER INIT...";    c = C_WARN; }
   else if (keyOffQuiet())            { s = "KEY OFF?";           c = C_DIM; }
+  else if (adapterQuietRun >= 2)     { s = OBD_LINK == OBD_LINK_WIRED ? "OBD LINK SILENT" : "ADAPTER SILENT"; c = C_CRIT; }
   else if (!ecuSeen)                 { s = "WAITING FOR ECU";    c = C_WARN; }
   else if (consecutiveFails >= 6)    { s = "ECU NOT RESPONDING"; c = C_CRIT; }
   else                               { s = "ECU OK";             c = C_OK; }
@@ -1600,7 +1631,7 @@ const uint16_t ELM_PAYLOAD_LEN = 128;
 #endif
 
 bool initElm() {
-  splash(OBD_LINK == OBD_LINK_WIRED ? "Wired OBD" : "Adapter found", "Starting OBD link (K-line init can take ~5 s)");
+  if (!quietReinit) splash(OBD_LINK == OBD_LINK_WIRED ? "Wired OBD" : "Adapter found", "Starting OBD link (K-line init can take ~5 s)");
   esp_task_wdt_reset();   // adapter init can block ~60 s worst case
   // protocol '0' = auto. The '99 4Runner uses ISO 9141-2, which auto finds.
   // begin() allocates the reply buffer every time it's called, so it runs once;
@@ -1608,10 +1639,13 @@ bool initElm() {
   bool ok;
   if (!elmStarted) { ok = elm.begin(obdStream(), false, ELM_TIMEOUT_MS, '0', ELM_PAYLOAD_LEN); elmStarted = true; }
   else             ok = elm.initializeELM('0');
+  bool quiet = quietReinit;
+  quietReinit = false;                             // a second try is a real problem: the splash says so
   if (!ok) {
     splash("Adapter not responding", "Retrying...");
     return false;
   }
+  if (quiet) Serial.println("Adapter set up again");
   return true;
 }
 
@@ -1625,12 +1659,15 @@ void resetReadings() {
     rd[i].oddCount = 0;
     rd[i].lastTryMs = 0;
     rd[i].lastGoodMs = 0;
+    rd[i].gapMs = 0;
     rd[i].alarmLatch = 0;
     rd[i].shownText = "";
     rd[i].shownLevel = -1;
   }
   ecuSeen = false;
   consecutiveFails = 0;
+  adapterQuietRun = adapterJunkRun = 0;
+  adapterChecked = adapterProbe = false;
   queryInFlight = false;
   pending = PA_NONE;
   clearArmed = false;
@@ -1686,6 +1723,7 @@ bool engineWarm() { return rd[P_COOLANT].valid && rd[P_COOLANT].value >= FT_WARM
 
 uint32_t lastIatPollMs = 0;
 void pickNextPid() {
+  if (adapterProbe) { adapterProbe = false; curPid = P_VOLTS; return; }   // see adapterTrouble
   // Slow lane: one long-term fuel trim every 15 s, alternating banks, so the
   // fuel trim watch runs on every page without slowing the main tiles.
   if (page != PAGE_FUEL && millis() - lastSlowPollMs > 15000) {
@@ -1729,9 +1767,17 @@ void pickNextPid() {
 // Bookkeeping for a checked, believable value
 void acceptReading(PidId id, float v) {
   Reading &r = rd[id];
+  uint32_t now = millis();
+  if (r.valid && r.lastGoodMs && now - r.lastGoodMs < STALE_MS) {
+    // Usual gap: a slow average. A long gap (an outage, a code job) counts as at most twice
+    // the usual one, so it can't stretch the limit; a slower page still pulls it up in a few readings.
+    uint32_t g = now - r.lastGoodMs;
+    if (r.gapMs && g > 2UL * r.gapMs) g = 2UL * r.gapMs;
+    r.gapMs = r.gapMs ? (uint16_t)((r.gapMs * 7UL + g) / 8) : (uint16_t)g;
+  }
   r.value = v;
   r.valid = true;
-  r.lastGoodMs = millis();
+  r.lastGoodMs = now;
   r.unsupported = false;
   r.noData = 0;
   if (id == P_TRANS && !extUnconfirmed()) { updateTripMax(v); addTransHeat(v); addTransSample(v); }   // TRANS?: display only
@@ -1749,7 +1795,10 @@ void acceptReading(PidId id, float v) {
 void breakPairs(PidId id) {
   if (id == P_TRANS)   { prevTrans = NO_TEMP; lastTransMs = 0; }
   if (id == P_COOLANT) prevCoolant = NO_TEMP;
-  if (id == P_SPEED)   lastSpeedMs = 0;
+  // Speed: no break. A lost reply between two good ones loses nothing, since the
+  // distance is the average of the two over the time between them; addDistance's
+  // 5 s limit already skips real gaps. (Breaking here lost ~10% of the km with 5% of
+  // replies lost: tools/stress link.)
   if (id == P_MAF)     lastMafMs = 0;
 }
 
@@ -1778,7 +1827,7 @@ void expireReadings() {
 // Returns true while the sequence is still going.
 bool extTransStep(int8_t st) {
   if (extStep == 1) {                                // header set (or not): ask
-    if (st == ELM_SUCCESS) { elm.sendCommand(TOYOTA_EXT_REQ); extStep = 2; return true; }
+    if (st == ELM_SUCCESS) { obdSend(TOYOTA_EXT_REQ); extStep = 2; return true; }
     extGot = 0;
   } else if (extStep == 2) {                         // reply in: decode, then restore
     // No answer = NO DATA, a refusal (7F 21 11/12/31: no mode 21 / no such record here),
@@ -1809,7 +1858,7 @@ bool extTransStep(int8_t st) {
     if (restoreOnly) { queryInFlight = false; return true; }
     return false;
   }
-  elm.sendCommand("ATSH7DF");
+  obdSend("ATSH7DF");
   extStep = 3;
   return true;
 }
@@ -1901,9 +1950,44 @@ void resetExtLayout() {
   saveExtLayout();                                 // ECU 0 (now current)
 }
 
+void obdSend(const char *cmd) { sentCmd = cmd; elm.sendCommand(cmd); }
+
+// Is the adapter itself in trouble (see adapterQuietRun)? Then it's set up again
+// (CS_ELM_INIT: the same start-up as at power-on, which after 3 failures drops the
+// link and searches again) and true is returned.
+bool adapterTrouble(int8_t st) {
+  size_t n = strlen(sentCmd);
+  bool restarted = st == ELM_SUCCESS && (strstr(elm.payload, "ELM327") != nullptr ||
+                   (n && strncmp(elm.payload, sentCmd, n) == 0));
+  // An ECU request that times out may only mean the truck is quiet: with the key off a
+  // K-line adapter's bus search can outlast the timeout on its own. So after two, the
+  // adapter is asked its own question (ATRV); if it answers, ECU silence stops counting
+  // until the ECU answers again. Its own commands timing out always count. Nothing
+  // counts before the ECU's first answer (a K-line start-up can be slow too).
+  bool silent = st == ELM_TIMEOUT || st == ELM_STOPPED || st == ELM_BUFFER_OVERFLOW;
+  bool atCmd = strncmp(sentCmd, "AT", 2) == 0;
+  if (silent && ecuSeen && (atCmd || (LINK_HAS_VBAT && !adapterChecked))) {
+    if (adapterQuietRun < 255) adapterQuietRun++;
+    if (adapterQuietRun == 2 && !atCmd && LINK_HAS_VBAT) adapterProbe = true;
+  } else if (!silent) {
+    if (atCmd && adapterQuietRun) adapterChecked = true;   // the adapter is fine; the ECU is quiet
+    adapterQuietRun = 0;                           // it answered (NO DATA and bus errors too)
+  }
+  if (!restarted && adapterQuietRun < ADAPTER_QUIET_LIMIT && adapterJunkRun < ADAPTER_JUNK_LIMIT) return false;
+  Serial.printf("Adapter %s: setting it up again\n", restarted ? "restarted (echo or banner)" :
+                adapterQuietRun >= ADAPTER_QUIET_LIMIT ? "not answering" : "answering junk");
+  if (adapterRestarts < 65535) adapterRestarts++;
+  adapterQuietRun = adapterJunkRun = 0;
+  queryInFlight = false; extStep = 0; extRestorePending = false;   // ATD puts the header back to 7DF
+  conn = CS_ELM_INIT; elmInitFails = 0;
+  quietReinit = true;                              // the page stays up; the status line says why
+  updateStatus();
+  return true;
+}
+
 void pollStep() {
   if (!queryInFlight && extRestorePending) {         // header not back on 7DF: nothing else until it is
-    elm.sendCommand("ATSH7DF"); extStep = 4; queryInFlight = true; lastSendMs = millis();
+    obdSend("ATSH7DF"); extStep = 4; queryInFlight = true; lastSendMs = millis();
     return;
   }
   if (!queryInFlight) {
@@ -1913,13 +1997,20 @@ void pollStep() {
     }
     else pickNextPid();
     lastSendMs = millis();
-    if (curPid == P_TRANS && extTrans) { elm.sendCommand(EXT_HDR_CMD[extHdr]); extStep = 1; }
-    else elm.sendCommand(SPEC[curPid].cmd);
+    if (curPid == P_TRANS && extTrans) { obdSend(EXT_HDR_CMD[extHdr]); extStep = 1; }
+    else obdSend(SPEC[curPid].cmd);
     queryInFlight = true;
     return;
   }
-  int8_t st = elm.get_response();
+  // Every byte already waiting, not one per loop pass (ELMduino takes one character a
+  // call; at one per pass a 20-character reply cost ~40 ms before the next request).
+  int8_t st = ELM_GETTING_MSG;
+  for (int i = 0; i < ELM_PAYLOAD_LEN + 8; i++) {
+    st = elm.get_response();
+    if (st != ELM_GETTING_MSG || obdCap.available() <= 0) break;
+  }
   if (st == ELM_GETTING_MSG) return;  // still waiting
+  if (adapterTrouble(st)) return;
   if (extStep && extTransStep(st)) return;
 
   queryInFlight = false;
@@ -2022,8 +2113,14 @@ void pollStep() {
     }
   }
 
+  if (st == ELM_SUCCESS && !(curPid == P_TRANS && extTrans)) {   // 21D9 layouts vary by truck: not the adapter's fault
+    if (got == 0) { if (adapterJunkRun < 255) adapterJunkRun++; }
+    else adapterJunkRun = 0;
+  }
+
   if (!fromEcu) return;
   if (got == 1) {
+    adapterChecked = false;
     ecuSeen = true;
     lastEcuOkMs = millis();
     consecutiveFails = 0;
@@ -2931,6 +3028,28 @@ bool hexAfter(const char *payload, const char *hdr, int n, uint8_t *out) {
   return true;
 }
 
+// A mode 01 reply, strictly: after any adapter text ("SEARCHING...", "BUS INIT: ...OK"),
+// only whole frames: exactly hdr + n bytes each (more than one when two ECUs answer),
+// or another module's refusal (7F xx xx), which is skipped. The first good frame's
+// bytes go in out. So a late reply glued in front ("410C 41 0D" then "41 0D 3C") or a
+// cut-off one can't be read as this reading.
+bool framedReply(const char *payload, const char *hdr, int n, uint8_t *out) {
+  const char *tail = payload;
+  for (const char *p = payload; *p; p++) if (!isxdigit((unsigned char)*p)) tail = p + 1;
+  size_t hl = strlen(hdr), fl = hl + 2 * n, len = strlen(tail), pos = 0;
+  bool found = false;
+  while (pos < len) {
+    size_t left = len - pos;
+    if (left >= fl && strncmp(tail + pos, hdr, hl) == 0) {
+      if (!found && !hexAfter(tail + pos, hdr, n, out)) return false;
+      found = true; pos += fl;
+    } else if (left >= 6 && strncmp(tail + pos, "7F", 2) == 0) {
+      pos += 6;                                    // 7F, the mode, the reason: someone else's "no"
+    } else return false;
+  }
+  return found;
+}
+
 // Adapter voltage reply, e.g. "12.6V" (or "ATRV12.6V" if echo is on). Strict:
 // digits, optional decimals, then V, nothing else.
 bool parseVolts(const char *payload, float &v) {
@@ -2954,7 +3073,7 @@ bool parseVolts(const char *payload, float &v) {
 int decodeReply(uint8_t fmt, const char *hdr, int nBytes, const char *payload, float &v) {
   if (fmt == F_VOLTS) return parseVolts(payload, v) ? 1 : 0;
   uint8_t b[2] = { 0, 0 };
-  if (nBytes > 2 || !hexAfter(payload, hdr, nBytes, b)) return 0;
+  if (nBytes > 2 || !framedReply(payload, hdr, nBytes, b)) return 0;
   switch (fmt) {
     case F_TRANS: if (b[0] == 0) return -1; v = b[0] - 40.0f; break;
     case F_TEMP:  v = b[0] - 40.0f; break;
@@ -4113,6 +4232,9 @@ void printDiag() {
   Serial.printf("\nDIAG supply_holds=%u held_now=%d last_v=%.2f\n", supplyHolds, supplyHeld ? 1 : 0, isnan(supply.last) ? 0.0f : supply.last);
   Serial.printf("DIAG crash=%s\n", crashSummary.length() ? crashSummary.c_str() : "none");
   Serial.printf("DIAG flash_records_bad=%u\n", sbTripLast.bad + sbTripCur.bad + sbPidMask.bad + sbThermo.bad + sbResets.bad);
+  Serial.printf("DIAG heap_free=%u heap_min=%u heap_block=%u loop_max_ms=%u adapter_restarts=%u\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+                (unsigned)(loopMaxUs / 1000), (unsigned)adapterRestarts);
 }
 
 // One line the update page looks for. Read-only: it reports, it changes nothing.
@@ -4164,6 +4286,11 @@ void serialCommands() {
 
 void loop() {
   esp_task_wdt_reset();
+  // Longest gap between two passes while running, blocking code jobs included (diag).
+  // Connecting and adapter set-up block on purpose and aren't counted.
+  uint32_t nowUs = micros();
+  if (conn == CS_RUNNING && loopLastUs && nowUs - loopLastUs > loopMaxUs) loopMaxUs = nowUs - loopLastUs;
+  loopLastUs = (conn == CS_RUNNING) ? nowUs : 0;
   serialCommands();
   updateBrightness();
 
@@ -4185,7 +4312,8 @@ void loop() {
       return;
 #endif
 
-    case CS_ELM_INIT:
+    case CS_ELM_INIT: {
+      bool again = quietReinit;                 // set up again mid-drive: no beep
       if (initElm()) {
 #if OBD_LINK == OBD_LINK_BT
         rememberAdapter(candidateAddr);        // it answered as an OBD adapter
@@ -4193,7 +4321,7 @@ void loop() {
         resetReadings();
         conn = CS_RUNNING;
         nextPendingCheckMs = millis() + PENDING_FIRST_S * 1000UL;
-        beep(1800, 80);
+        if (!again) beep(1800, 80);
         fullRedraw();
       } else {
         delay(2000);
@@ -4205,6 +4333,7 @@ void loop() {
         }
       }
       return;
+    }
 
     case CS_RUNNING:
       if (!linkUp()) {
@@ -4259,11 +4388,13 @@ void loop() {
   if (pending != PA_NONE && !queryInFlight && (!quiet || userAction)) {
     PendingAction a = pending;
     pending = PA_NONE;
+    uint32_t jobStart = millis();
     if (a == PA_READ)  doReadCodes();
     if (a == PA_CLEAR) doClearCodes();
     if (a == PA_AUTO_PENDING) doAutoPending();
     if (a == PA_SCAN) doScan();
     if (a == PA_PROTO) doProtoCheck();
+    lastBlockEndMs = millis(); lastBlockLenMs = lastBlockEndMs - jobStart;
   } else if (!quiet || queryInFlight || probeNow || millis() - lastSendMs >= KEYOFF_PROBE_S * 500UL) {
     // Two probes per KEYOFF_PROBE_S: the ECU, then the adapter's volts. A tap asks the ECU now;
     // a tap during a probe's wait asks right after it.

@@ -54,6 +54,13 @@ void tone(int pin, int freq, int ms = 0); // recorded (beep counting)
 inline void noTone(int) {}
 inline bool ledcAttach(int, int, int) { return true; }
 void ledcWrite(int pin, int duty);        // recorded (LED colour, backlight)
+// ESP.getFreeHeap() and friends (diag): fixed numbers on the Mac
+struct EspStub {
+  uint32_t getFreeHeap() { return 150000; }
+  uint32_t getMinFreeHeap() { return 120000; }
+  uint32_t getMaxAllocHeap() { return 100000; }
+};
+static EspStub ESP;
 inline long map(long x, long a, long b, long c, long d) { return (x - a) * (d - c) / (b - a) + c; }
 
 class Stream : public Print {
