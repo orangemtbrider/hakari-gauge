@@ -43,7 +43,7 @@ PARTS = [("bootloader", 0x1000, "FourRunnerDash.ino.bootloader.bin"),
          ("boot_app0", 0xE000, "boot_app0.bin"),
          ("app", 0x10000, "FourRunnerDash.ino.bin")]
 APP_SLOT = 2031616                                # no_fs app slot
-APP_WARN, APP_MAX = 0.87, 0.90                    # flash budget: warn above 87 %, refuse above 90 %
+APP_WARN = 0.87                                   # flash budget: warn above 87 % (little room left for new code)
 VIDEO_MAX = 750 * 1024                            # boot video budget (BOOT_VIDEO_BYTES)
 # Files that are per-dash, generated or local, so never part of "is the tree clean?"
 NOT_SOURCE = ("local_config.h", "boot_video_data.h", "CLAUDE.md", ".DS_Store")
@@ -280,10 +280,10 @@ def cmd_build(a):
                 sys.exit(f"Built image is missing {needle!r}; nothing published.")
         if home.encode() in blob or b"/Users/" in blob:
             sys.exit("Built image still contains a local path; nothing published.")
-        if len(blob) > APP_SLOT * APP_MAX:
-            sys.exit(f"Image uses {len(blob) / APP_SLOT:.1%} of the app slot (limit {APP_MAX:.0%}); nothing published.")
         if len(blob) > APP_SLOT * APP_WARN:
-            print(f"WARNING: image uses {len(blob) / APP_SLOT:.1%} of the app slot (budget {APP_WARN:.0%}).")
+            # Not a refusal: anything that fits the slot flashes and updates fine. It means
+            # the next firmware feature may not fit beside this order's boot video.
+            print(f"WARNING: image uses {len(blob) / APP_SLOT:.1%} of the app slot ({(APP_SLOT - len(blob)) // 1024} KiB left).")
         profile = re.search(r'#define PROFILE_NAME "([^"]+)"', cfg_text)
         if not profile:
             inc = re.search(r'#include\s+"(profiles/[^"]+)"', cfg_text)

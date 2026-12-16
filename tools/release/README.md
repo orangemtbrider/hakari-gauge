@@ -57,8 +57,8 @@ removed and it must fail.
 
 ## Build records, reproducible images and the bench test
 
-`build` refuses an image over 90% of the app slot (warns above 87%) or a boot
-video over 750 KiB, and writes a private `build.json` in the order folder: git
+`build` warns when an image uses over 87% of the app slot (room left for new
+firmware code), refuses a boot video over 750 KiB, and writes a private `build.json` in the order folder: git
 commit (and whether the sketch had uncommitted changes), hashes of every
 sketch-extra file, toolchain, flash use and the SHA-256 of every part.
 
