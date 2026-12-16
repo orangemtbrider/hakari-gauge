@@ -154,6 +154,7 @@
 #include "trans_check.h"
 #include "saved_block.h"    // checked records in flash, with a last-good copy
 #include "power_guard.h"    // flash writes wait for steady power; reset log
+#include "obd_capture.h"    // "capture on": record truck traffic for replay (listens only)
 #ifndef HAKARI_HOST
 // power_guard.h maps reset reasons by number so it can run on the Mac: hold it to the real enum
 static_assert(ESP_RST_POWERON == RST_POWERON && ESP_RST_SW == RST_SW && ESP_RST_PANIC == RST_PANIC &&
@@ -491,6 +492,7 @@ wired::WiredElm obdLink(kPort, cPort, wiredVbat);
 BluetoothSerial SerialBT;
 #endif
 ELM327 elm;
+CaptureStream obdCap;              // between the ELM code and the link: passes everything through
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, TFT_MISO, HSPI);
 Arduino_GFX *gfx = new Arduino_ILI9341(bus, GFX_NOT_DEFINED, DISPLAY_ROTATION, DISPLAY_INVERT);
@@ -1577,12 +1579,12 @@ float wiredVbat() {
   return NAN;
 #endif
 }
-Stream &obdStream() { return obdLink; }
+Stream &obdStream() { obdCap.link = &obdLink; obdCap.out = &Serial; obdCap.clock = []() -> uint32_t { return millis(); }; return obdCap; }
 bool linkUp()       { return true; }          // the cable is the link
 void linkDrop()     { obdLink.close(); }
 const uint16_t ELM_TIMEOUT_MS = 6000;         // a K-line search can take ~4 s
 #else
-Stream &obdStream() { return SerialBT; }
+Stream &obdStream() { obdCap.link = &SerialBT; obdCap.out = &Serial; obdCap.clock = []() -> uint32_t { return millis(); }; return obdCap; }
 bool linkUp()       { return SerialBT.connected(); }
 void linkDrop()     { SerialBT.disconnect(); }
 const uint16_t ELM_TIMEOUT_MS = 4000;
@@ -4131,6 +4133,13 @@ void serialCommands() {
       printIdentity();
     } else if (line.equalsIgnoreCase("diag")) {
       printDiag();
+    } else if (line.equalsIgnoreCase("capture on")) {
+      // Header for docs/obd-capture-format.md; fill in profile (the file name)/truck/adapter when saving
+      Serial.printf("# hakari-capture 1\n# profile: \n# profile-name: %s\n# fw: %s\n# truck: \n# adapter: \n# source: real truck\n", PROFILE_NAME, FW_VERSION);
+      obdCap.start(true);
+    } else if (line.equalsIgnoreCase("capture off")) {
+      obdCap.start(false);
+      Serial.println("# capture off");
     } else if (line.equalsIgnoreCase("crash clear")) {
 #ifndef HAKARI_HOST
       esp_core_dump_image_erase();

@@ -14,6 +14,8 @@
 //     nvs      --case N         start-up with missing / wrong / nonsense saved values
 //     render   OUTDIR           extreme values on every page, saved as PPM
 //     power                     crank dip at a stop, power cut mid-save, brownout restart
+//     replay   FILE             a recorded capture (docs/obd-capture-format.md) answers the dash
+//     record   FILE --minutes N the dash's own recorder ("capture on") against the fake truck
 //   common: --seed N  --start-ms N (clock at power-on)  --log FILE (serial output)
 // Prints one RESULT line per check: PASS, FAIL (with the first example) or INFO.
 #include "sketch.cpp"
@@ -405,6 +407,95 @@ static std::string junk(const std::string &c, const std::string &good) {
   return s;
 }
 
+// ---- replay: a recorded capture answers instead of the fake truck ----
+struct RepAns { int lat; std::string text; bool timeout; };
+struct Replay {
+  bool on = false;
+  std::map<std::string, std::vector<RepAns>> by;
+  std::map<std::string, size_t> next;
+  std::vector<std::string> expects;
+  std::string source;
+  double spanS = 0;
+  long lines = 0, unknown = 0;
+};
+static Replay rp;
+static bool unescapeReply(const std::string &s, std::string &o) {
+  o.clear();
+  for (size_t i = 0; i < s.size(); i++) {
+    if (s[i] != '\\') { if ((unsigned char)s[i] < 32 || (unsigned char)s[i] > 126) return false; o += s[i]; continue; }
+    if (++i >= s.size()) return false;
+    if (s[i] == 'r') o += '\r'; else if (s[i] == 'n') o += '\n'; else if (s[i] == '\\') o += '\\';
+    else if (s[i] == 'x' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+      o += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2;
+    } else return false;
+  }
+  return true;
+}
+// Reads a capture; on a problem sets err to "line N: what" and returns false (nothing guessed)
+static bool loadCapture(const char *path, std::string &err) {
+  FILE *f = fopen(path, "r");
+  if (!f) { err = std::string("can't open ") + path; return false; }
+  char buf[8192]; int n = 0; double t0 = -1, t1 = 0; bool sawProfile = false;
+  while (fgets(buf, sizeof buf, f)) {
+    n++;
+    std::string l(buf);
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+    if (n == 1) { if (l != "# hakari-capture 1") { err = "line 1: not a capture (first line must be '# hakari-capture 1')"; fclose(f); return false; } continue; }
+    if (l.empty()) continue;
+    if (l[0] == '#') {
+      if (l.rfind("# expect:", 0) == 0) rp.expects.push_back(l.substr(9 + (l.size() > 9 && l[9] == ' ')));
+      if (l.rfind("# source:", 0) == 0) rp.source = l.substr(9);
+      if (l.rfind("# profile:", 0) == 0) {          // a capture only replays on the profile it was recorded on
+        std::string pf = l.substr(10); while (!pf.empty() && pf[0] == ' ') pf.erase(0, 1);
+        while (!pf.empty() && pf.back() == ' ') pf.pop_back();
+        if (pf != PROFILE_NAME_SHORT) { err = fmt("line %d: recorded on profile '%s', this build is '%s'", n, pf.c_str(), PROFILE_NAME_SHORT); fclose(f); return false; }
+        sawProfile = true;
+      }
+      continue;
+    }
+    std::vector<std::string> fld; size_t a = 0;
+    for (size_t b; (b = l.find('\t', a)) != std::string::npos; a = b + 1) fld.push_back(l.substr(a, b - a));
+    fld.push_back(l.substr(a));
+    if (fld.size() != 5) { err = fmt("line %d: %zu fields, want 5 (t_ms, command, latency_ms, reply, flags)", n, fld.size()); fclose(f); return false; }
+    char *e1, *e2;
+    double t = strtod(fld[0].c_str(), &e1); long lat = strtol(fld[2].c_str(), &e2, 10);
+    bool cmdOk = !fld[1].empty() && fld[1].size() <= 20;
+    for (char c : fld[1]) if (!(isdigit((unsigned char)c) || isupper((unsigned char)c) || c == '@')) cmdOk = false;
+    std::string reply;
+    if (fld[0].empty() || *e1 || fld[2].empty() || *e2 || lat < 0 || lat > 120000) { err = fmt("line %d: time or latency isn't a number", n); fclose(f); return false; }
+    if (!cmdOk) { err = fmt("line %d: command '%s' isn't one", n, fld[1].c_str()); fclose(f); return false; }
+    if (!unescapeReply(fld[3], reply)) { err = fmt("line %d: reply has a raw control byte or a bad escape", n); fclose(f); return false; }
+    if (!fld[4].empty() && fld[4] != "timeout") { err = fmt("line %d: unknown flag '%s'", n, fld[4].c_str()); fclose(f); return false; }
+    rp.by[fld[1]].push_back({ (int)lat, reply, fld[4] == "timeout" });
+    if (t0 < 0) t0 = t;
+    t1 = t;
+    rp.lines++;
+  }
+  fclose(f);
+  if (n == 0) { err = "line 1: empty file"; return false; }
+  if (!rp.lines) { err = "no exchanges in the capture"; return false; }
+  if (!sawProfile) { err = "header: no '# profile:' line (the profile file the gauge ran, e.g. gx460)"; return false; }
+  rp.spanS = (t1 - t0) / 1000;
+  return true;
+}
+static std::string answer(const std::string &c, int &latencyMs);
+// The next recorded reply to this command. false = the truck said nothing (timeout).
+static bool replayAnswer(const std::string &cmd, int &lat, std::string &text) {
+  auto it = rp.by.find(cmd);
+  if (cmd.rfind("AT", 0) == 0 && it != rp.by.end()) { int l; answer(cmd, l); }   // adapter state (header, spaces) as the dash set it
+  if (it == rp.by.end()) {
+    bool at = cmd.rfind("AT", 0) == 0;
+    if (at && cmd != "ATRV") { text = answer(cmd, lat); return true; }   // the adapter's own behaviour, not truck data
+    rp.unknown++; lat = 40; text = at ? "?" : "NO DATA";                 // the truck's data we don't have
+    return true;
+  }
+  size_t &i = rp.next[cmd];
+  const RepAns &a = it->second[i % it->second.size()];
+  i++;
+  lat = a.lat; text = a.text;
+  return !a.timeout;
+}
+
 static std::string lastCmd, lastReply;
 static void queueOut(const std::string &s, int latencyMs, bool prompt = true) {
   lastReply = s + (prompt ? "\r\r>" : "");
@@ -428,6 +519,15 @@ void fakeBtWrite(uint8_t c) {
     for (char ch : injectOnce) ad.out.push_back({ t, ch });
     ad.out.push_back({ t, '>' });
     injectOnce.clear();
+    return;
+  }
+  if (rp.on) {                                       // replay: the capture answers, exactly as recorded
+    int lat; std::string t;
+    if (!replayAnswer(cmd, lat, t)) return;
+    lastReply = t + ">";
+    uint64_t at = simUs + (uint64_t)lat * 1000;
+    for (char ch : t) ad.out.push_back({ at, ch });
+    ad.out.push_back({ at, '>' });
     return;
   }
   int lat; std::string a = answer(cmd, lat);
@@ -1674,6 +1774,82 @@ static void scnPower() {
   pass("power: INFO page draws with the restart count");
 }
 
+// Replay a capture: the always-on checks run, plus the capture's own expectations.
+static PidId expectPid(const std::string &n) { return n == "TRANS" ? P_TRANS : n == "COOLANT" ? P_COOLANT : P_COUNT; }
+static void scnReplay(const char *path) {
+#if OBD_LINK == OBD_LINK_WIRED
+  fail("replay: runs on the Bluetooth build", "this is the wired build"); return;
+#endif
+  std::string err;
+  if (!loadCapture(path, err)) { fail("replay: the capture file is well-formed", err); return; }
+  pass("replay: the capture file is well-formed");
+  struct Ex { std::string kind; PidId id; float lo, hi; };
+  std::vector<Ex> ex;
+  for (auto &e : rp.expects) {
+    char k[32] = "", n[32] = ""; float lo = 0, hi = 0;
+    if (sscanf(e.c_str(), "range %31s %f %f", n, &lo, &hi) == 3 && expectPid(n) != P_COUNT) ex.push_back({ "range", expectPid(n), lo, hi });
+    else if (sscanf(e.c_str(), "%31s", k) == 1 && (!strcmp(k, "no-alarm") || !strcmp(k, "trans-shown"))) ex.push_back({ k, P_COUNT, 0, 0 });
+    else { fail("replay: every expectation is understood", "'" + e + "'"); return; }
+  }
+  honestTruck = false;                       // the fake truck's model isn't the truck here
+  rp.on = true;
+  bootDash(); keyOn();
+  bool transSeen = false;
+  runFor(std::max(120.0, rp.spanS + 60), [&]() {
+    if (rd[P_TRANS].valid) transSeen = true;
+    for (auto &x : ex) {
+      if (x.kind == "range" && rd[x.id].valid && (rd[x.id].value < x.lo || rd[x.id].value > x.hi))
+        fail("replay: shown values stay in the capture's expected range", fmt("%s %.1f outside %.0f..%.0f", LABELS[x.id], rd[x.id].value, x.lo, x.hi));
+      if (x.kind == "no-alarm")
+        for (PidId id : { P_TRANS, P_COOLANT })
+          if (rd[id].valid && levelFor(id, rd[id].value, 1) > 0) fail("replay: no alarm (the truck wasn't hot)", fmt("%s %.1f", LABELS[id], rd[id].value));
+    }
+  });
+  for (auto &x : ex) {
+    if (x.kind == "range") pass("replay: shown values stay in the capture's expected range");
+    if (x.kind == "no-alarm") pass("replay: no alarm (the truck wasn't hot)");
+    if (x.kind == "trans-shown") expect(transSeen, "replay: trans temp is shown", "trans never valid");
+  }
+  info(fmt("replay: %ld exchanges, %zu commands, %ld requests the capture had no answer for; source:%s",
+           rp.lines, rp.by.size(), rp.unknown, rp.source.c_str()));
+  pass("replay: runs the whole capture without faults");
+}
+
+// Record with the dash's own recorder ("capture on" over USB) against the fake truck.
+// Output is marked "source: simulator": it is for testing replay, never a truck's data.
+static void scnRecord(const char *out, double minutes) {
+  std::string tmp = std::string(out) + ".serial";
+  serialLog = fopen(tmp.c_str(), "w");
+  if (!serialLog) { fail("record: output file", tmp); return; }
+  truck.ambient = 18;
+  bootDash();
+  for (char c : std::string("capture on\n")) serialIn.push_back(c);
+  keyOn(); recovers(120, "record start");
+  float lo[2] = { 999, 999 }, hi[2] = { -999, -999 }; bool alarm = false;
+  runFor(minutes * 60, [&]() {
+    PidId ids[2] = { P_TRANS, P_COOLANT };
+    for (int k = 0; k < 2; k++) if (rd[ids[k]].valid) {
+      lo[k] = std::min(lo[k], rd[ids[k]].value); hi[k] = std::max(hi[k], rd[ids[k]].value);
+      if (levelFor(ids[k], rd[ids[k]].value, 1) > 0) alarm = true;
+    }
+  });
+  for (char c : std::string("capture off\n")) serialIn.push_back(c);
+  runFor(1);
+  fclose(serialLog); serialLog = nullptr;
+  FILE *in = fopen(tmp.c_str(), "r"), *o = fopen(out, "w");
+  fprintf(o, "# hakari-capture 1\n# profile: %s\n# truck: none (the stress harness's fake truck)\n# adapter: fake ELM327 (tools/stress)\n"
+             "# source: simulator, tools/stress record (NOT a real truck: for testing replay only)\n", PROFILE_NAME_SHORT);
+  if (lo[1] < hi[1]) fprintf(o, "# expect: range COOLANT %.0f %.0f\n", floorf(lo[1]) - 1, ceilf(hi[1]) + 1);
+  if (TRANS_SOURCE != TRANS_NONE && lo[0] < hi[0]) fprintf(o, "# expect: range TRANS %.0f %.0f\n", floorf(lo[0]) - 1, ceilf(hi[0]) + 1);
+  if (!alarm) fprintf(o, "# expect: no-alarm\n");
+  if (TRANS_SOURCE != TRANS_NONE && hi[0] > -999) fprintf(o, "# expect: trans-shown\n");
+  char line[8192]; long n = 0;
+  while (fgets(line, sizeof line, in)) if (!strncmp(line, "CAP\t", 4)) { fputs(line + 4, o); n++; }
+  fclose(in); fclose(o); remove(tmp.c_str());
+  expect(n > 100, "record: the dash's recorder captured the exchanges", fmt("%ld lines", n));
+  info(fmt("record: %ld exchanges in %.0f min -> %s", n, minutes, out));
+}
+
 static void onDeath() {
   std::string r;
   for (unsigned char ch : lastReply) r += (ch >= 32 && ch < 127) ? std::string(1, ch) : fmt("\\x%02x", ch);
@@ -1684,7 +1860,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn|power [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn|power|replay FILE|record FILE [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -1713,6 +1889,8 @@ int main(int argc, char **argv) {
   else if (scn == "transcheck") scnTransCheck();
   else if (scn == "thermolearn") scnThermoLearn();
   else if (scn == "power") scnPower();
+  else if (scn == "replay") scnReplay(out);
+  else if (scn == "record") scnRecord(out, n < 0 ? 10 : n);
   else { fprintf(stderr, "unknown scenario\n"); return 2; }
   if (scn == "drive") {
     nvsReport(drivingS / 3600);

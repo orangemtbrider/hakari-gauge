@@ -38,6 +38,15 @@ for p in $PROFILES; do
   run $p power power &
   wait
 done
+# Record and replay (Bluetooth: the recorder sits on the adapter link): the round trip on
+# gx470, then every real capture in tools/stress/captures on the profile it names
+if [[ -z "$WIRED" ]]; then
+  zsh "$HERE/test_replay.sh" gx470 > "$R/gx470__replaytest.txt" 2>&1
+  for c in "$HERE"/captures/*.cap.txt(N); do
+    cprof=$(sed -n 's/^# profile: *\([^ ]*\).*/\1/p' "$c" | head -1)
+    run ${cprof:-unknown} replay_${c:t:r} replay "$c"
+  done
+fi
 [[ -z "$QUICK" ]] && run 4runner_3rdgen_auto drive52 drive --days 52    # crosses the 49.7-day millis() wrap
 # 2003-04 trucks (ISO/KWP, trans via mode 01 PID B4) on the TOYOTA_EXT profiles:
 # the trans self-check and the connection faults, against a K-line truck
