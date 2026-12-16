@@ -43,5 +43,8 @@ for t in trans_check thermo_learn saved_block power_guard; do
   c++ -std=c++17 -Wall -I "$HERE/../FourRunnerDash" -o "$BUILD/test_$t" "$HERE/../tools/test/${t}_test.cpp"
   "$BUILD/test_$t" || bad=1
 done
+# The OBD capture recorder (needs the stress harness's Arduino stubs for Stream)
+c++ -std=c++17 -Wall -I "$HERE/../tools/stress/stubs" -I "$HERE/../FourRunnerDash" -o "$BUILD/test_obd_capture" "$HERE/../tools/test/obd_capture_test.cpp"
+"$BUILD/test_obd_capture" || bad=1
 (( bad )) && echo "SOME TESTS FAILED" || echo "ALL TESTS PASSED"
 exit $bad

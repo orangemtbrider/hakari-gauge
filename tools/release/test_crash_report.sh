@@ -24,6 +24,11 @@ OUT2=$(print -r -- "$BAD" | python3 "$HERE/crash_report.py" decode --elf "$ELF")
 check "a crash from another build is refused" '(( rc2 != 0 )) && print -r -- "$OUT2" | grep -q "^REFUSED"'
 OUT3=$(echo "DIAG crash=none" | python3 "$HERE/crash_report.py" decode --elf "$ELF"); rc3=$?
 check "no crash saved is reported as such" '(( rc3 == 0 )) && print -r -- "$OUT3" | grep -q "No crash saved"'
+SP="${LINE/task=loopTask/task=Tmr Svc}"
+OUT4=$(print -r -- "$SP" | python3 "$HERE/crash_report.py" decode --elf "$ELF"); rc4=$?
+check "a task name with a space still decodes" '(( rc4 == 0 )) && print -r -- "$OUT4" | grep -q "task Tmr Svc" && print -r -- "$OUT4" | grep -q "maybeSaveMaint"'
+OUT5=$(print -r -- "${LINE% elf=*}" | python3 "$HERE/crash_report.py" decode --order no-such-order 2>&1); rc5=$?
+check "no elf= with --order asks for --elf" '(( rc5 != 0 )) && print -r -- "$OUT5" | grep -q "pass --elf"'
 print -r -- "$OUT"
 echo "crash_report: $runs checks, $fails failed"
 (( fails == 0 ))

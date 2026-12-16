@@ -17,7 +17,7 @@ class CaptureStream : public Stream {
 
   // Recording starts at the next command boundary, so a command half-sent when it's
   // turned on isn't recorded as a shorter, different command.
-  void start(bool on) { on_ = on; synced_ = false; cmdLen_ = nextLen_ = 0; replyLen_ = 0; waiting_ = false; lines = 0; }
+  void start(bool on) { on_ = on; synced_ = false; cmdLen_ = nextLen_ = 0; replyLen_ = 0; waiting_ = false; cut_ = nextCut_ = false; lines = 0; }
   bool capturing() const { return on_; }
 
   using Print::write;
@@ -29,7 +29,7 @@ class CaptureStream : public Stream {
   void flush() override { link->flush(); }
 
  private:
-  bool on_ = false, waiting_ = false, synced_ = false;
+  bool on_ = false, waiting_ = false, synced_ = false, cut_ = false, nextCut_ = false;   // cut = didn't fit
   char cmd_[24], next_[24], reply_[400];
   uint8_t cmdLen_ = 0, nextLen_ = 0;
   uint16_t replyLen_ = 0;
@@ -41,11 +41,12 @@ class CaptureStream : public Stream {
       if (!synced_) { synced_ = true; nextLen_ = 0; return; }
       if (waiting_) emit("timeout");               // a new command before the last one's '>'
       memcpy(cmd_, next_, nextLen_); cmdLen_ = nextLen_; cmd_[cmdLen_] = 0;
+      cut_ = nextCut_; nextCut_ = false;
       nextLen_ = 0; replyLen_ = 0; reply_[0] = 0;
       sentMs_ = clock ? clock() : 0;
       waiting_ = cmdLen_ > 0;
-    } else if (c != ' ' && c != '\n' && nextLen_ < sizeof(next_) - 1) {
-      next_[nextLen_++] = (char)toupper(c);
+    } else if (c != ' ' && c != '\n') {
+      if (nextLen_ < sizeof(next_) - 1) next_[nextLen_++] = (char)toupper(c); else nextCut_ = true;
     }
   }
   void rx(uint8_t c) {
@@ -58,14 +59,16 @@ class CaptureStream : public Stream {
     else if (c >= 32 && c < 127) { e[0] = (char)c; e[1] = 0; }
     else snprintf(e, sizeof e, "\\x%02X", c);
     size_t n = strlen(e);
-    if (replyLen_ + n < sizeof(reply_)) { memcpy(reply_ + replyLen_, e, n + 1); replyLen_ += n; }
+    if (replyLen_ + n < sizeof(reply_)) { memcpy(reply_ + replyLen_, e, n + 1); replyLen_ += n; } else cut_ = true;
   }
   void emit(const char *flag) {
     if (!out) return;
     char b[sizeof(reply_) + 80];
     uint32_t now = clock ? clock() : 0;
-    snprintf(b, sizeof b, "CAP\t%lu\t%s\t%lu\t%s\t%s\n", (unsigned long)sentMs_, cmd_, (unsigned long)(now - sentMs_), reply_, flag);
+    // A command or reply too long for the buffers is marked, never passed off as whole
+    snprintf(b, sizeof b, "CAP\t%lu\t%s\t%lu\t%s\t%s\n", (unsigned long)sentMs_, cmd_, (unsigned long)(now - sentMs_), reply_, cut_ ? "truncated" : flag);
     out->print(b);
     lines++;
+    cut_ = false;
   }
 };

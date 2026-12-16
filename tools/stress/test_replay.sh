@@ -22,6 +22,8 @@ sed 's/^# expect: no-alarm/# expect: no-alrm/' "$W/sim.cap.txt" > "$W/typo.cap.t
 res "replay: an unknown expectation is refused" 'grep -q "^RESULT FAIL | replay: every expectation is understood" "$W/typo.txt"'
 sed -E 's/^# expect: range COOLANT .*/# expect: range COOLANT 150 160/' "$W/sim.cap.txt" > "$W/wrong.cap.txt"; "$B" replay "$W/wrong.cap.txt" > "$W/wrong.txt"
 res "replay: a shown value outside the expected range fails" 'grep -q "^RESULT FAIL | replay: shown values stay in the capture" "$W/wrong.txt"'
+awk 'NR==300{sub(/\t[^\t]*$/, "\ttruncated")}1' "$W/sim.cap.txt" > "$W/cut.cap.txt"; "$B" replay "$W/cut.cap.txt" > "$W/cut.txt"
+res "replay: a line the recorder cut off is refused" 'grep -q "^RESULT FAIL | replay: the capture file is well-formed.*line 300.*cut this exchange off" "$W/cut.txt"'
 sed -E 's/^# profile: .*/# profile: not_this_one/' "$W/sim.cap.txt" > "$W/other.cap.txt"; "$B" replay "$W/other.cap.txt" > "$W/other.txt"
 res "replay: a capture from another profile is refused" 'grep -q "^RESULT FAIL | replay: the capture file is well-formed.*recorded on profile" "$W/other.txt"'
 echo "exit $bad"

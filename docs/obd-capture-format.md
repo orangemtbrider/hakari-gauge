@@ -17,7 +17,10 @@ Firmware 1.1.0 or later, gauge in the truck, laptop on the gauge's USB at 115200
 4. Turn it into a capture file: keep the `CAP` lines, drop the `CAP<TAB>` prefix, and put
    the header (below) on top. `tools/stress/captures/README.md` has a one-liner.
 
-Recording only listens: it changes nothing the gauge sends to the truck.
+Recording only listens: it changes nothing the gauge sends to the truck. It does slow
+the gauge a little: each CAP line is printed over USB as the reply comes in (up to
+~40 ms at 115200 baud), so the gauge asks a bit less often while recording. Latencies
+are still measured from command to `>`, so they are the adapter's and truck's own.
 
 ## The file
 
@@ -32,7 +35,7 @@ is one exchange, five fields separated by one TAB:
 | `command` | as sent, spaces removed, upper case: `010C`, `ATRV`, `21D9` |
 | `latency_ms` | command sent → reply's `>` prompt received |
 | `reply` | the adapter's text up to (not including) the `>` prompt. Carriage returns as `\r`, line feeds as `\n`, a backslash as `\\`, other bytes outside printable ASCII as `\xHH` |
-| `flags` | empty, or `timeout` (no `>` came back before the gauge gave up) |
+| `flags` | empty, `timeout` (no `>` came back before the gauge gave up), or `truncated` (the command or reply was longer than the recorder keeps: 23 and 400 characters; replay refuses the line, so delete it) |
 
 Header (required first line, then the rest in any order):
 

@@ -53,7 +53,8 @@ where `ruleset.json` is the current ruleset plus:
 
 ## Trade-offs
 
-- A docs-only PR waits for the stress suite too (up to an hour). Acceptable: PRs here
+- A docs-only PR waits for the stress suite too (about 30 min on an 8-core Mac; likely
+  1-2 hours on GitHub's 3-core macOS runners, not yet timed there). Acceptable: PRs here
   are rare and the suite is the guard. A `paths-ignore` for `docs/**` could be added later.
 - Alex is the only committer, so "required" mainly stops a tired merge of a red PR; it
   doesn't replace `verify_order.sh` on each order (which also checks the order's own config).

@@ -22,7 +22,9 @@ jobs:
         run: zsh tests/run_tests.sh
   stress-quick:
     runs-on: macos-15
-    timeout-minutes: 120
+    # ~30 min on an 8-core Mac (2026-12-16, every profile); GitHub's macOS runners have
+    # 3 cores, so allow several times that. Time the first real run and tighten this.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Install arduino-cli

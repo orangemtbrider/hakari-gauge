@@ -21,6 +21,9 @@
 #ifndef SUPPLY_STALE_MS
 #define SUPPLY_STALE_MS  30000    // older readings say nothing about now
 #endif
+#ifndef SUPPLY_LOW_HOLD_MS
+#define SUPPLY_LOW_HOLD_MS 300000 // ...except a low one: the adapter often drops out in a deep
+#endif                            // crank or on a dying battery, so silence after "low" isn't "fine"
 
 struct SupplyGuard {
   float last = NAN, prev = NAN;
@@ -31,9 +34,12 @@ struct SupplyGuard {
   }
   // Safe to write flash now? No reading (wired board without a divider) or only an
   // old one: yes, because holding saves forever would lose more than it protects.
+  // A low last reading holds for longer (SUPPLY_LOW_HOLD_MS) before it counts as old.
   bool steady(uint32_t nowMs) const {
-    if (isnan(last) || nowMs - lastMs > SUPPLY_STALE_MS) return true;
-    if (last < SUPPLY_MIN_V) return false;
+    if (isnan(last)) return true;
+    uint32_t age = nowMs - lastMs;
+    if (last < SUPPLY_MIN_V) return age > SUPPLY_LOW_HOLD_MS;
+    if (age > SUPPLY_STALE_MS) return true;
     if (!isnan(prev) && fabsf(last - prev) >= SUPPLY_STEP_V) return false;
     return true;
   }

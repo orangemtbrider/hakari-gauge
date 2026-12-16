@@ -26,8 +26,10 @@ int main() {
   { SupplyGuard g; float v = 12.6f; uint32_t t = 0; bool heldAbove = false;
     for (; v > 10.0f; v -= 0.1f, t += 1000) { g.feed(v, t); if (v >= 11.05f && !g.steady(t)) heldAbove = true; }
     CHECK(!heldAbove && !g.steady(t)); }
-  // A low reading goes stale after SUPPLY_STALE_MS: allowed again (doesn't hold saves forever)
-  { SupplyGuard g; g.feed(9.0f, 1000); CHECK(!g.steady(1000 + SUPPLY_STALE_MS)); CHECK(g.steady(1001 + SUPPLY_STALE_MS)); }
+  // a low reading followed by silence (adapter dropped out): held for SUPPLY_LOW_HOLD_MS, not 30 s
+  { SupplyGuard g; g.feed(9.0f, 1000); CHECK(!g.steady(1001 + SUPPLY_STALE_MS)); CHECK(!g.steady(1000 + SUPPLY_LOW_HOLD_MS)); CHECK(g.steady(1001 + SUPPLY_LOW_HOLD_MS)); }
+  // a jump followed by silence: an old reading, fine after SUPPLY_STALE_MS
+  { SupplyGuard g; g.feed(14.0f, 1000); g.feed(12.5f, 2000); CHECK(!g.steady(2000 + SUPPLY_STALE_MS)); CHECK(g.steady(2001 + SUPPLY_STALE_MS)); }
   // millis() wrap: a reading just before the wrap is still fresh just after it
   { SupplyGuard g; g.feed(9.0f, 0xFFFFFF00u); CHECK(!g.steady(0x00000100u)); }
   // NaN / inf readings are ignored

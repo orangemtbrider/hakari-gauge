@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Runs the whole stress suite: every scenario on every vehicle profile.
 #   tools/stress/run_all.sh [quick] [wired]
-#     quick  shorter runs (~5 min), for after a change
+#     quick  shorter runs, for after a change (~30 min for every profile on an 8-core Mac)
 #     wired  the wired build (K-line + CAN fake trucks) instead of Bluetooth
 # Writes tools/stress/build/results[_wired]/*.txt and prints a summary. Exit code 1 if
 # any check FAILs that isn't a known, reported finding (see KNOWN below).

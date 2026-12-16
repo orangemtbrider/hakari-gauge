@@ -26,7 +26,7 @@ ELF_DIR = os.environ.get("HAKARI_ELF_DIR", "/Volumes/TOSHIBA EXT/Hakari Gauge/el
 UNITS = os.environ.get("HAKARI_UNITS", os.path.expanduser("~/.hakari/units"))
 ESPTOOL = os.environ.get("HAKARI_ESPTOOL", os.path.join(TOOLS, "esptool_py", "5.3.1", "esptool"))
 COREDUMP_OFFSET, COREDUMP_SIZE = 0x3F0000, 0x10000
-LINE_RE = re.compile(r"crash=task=(?P<task>\S+) pc=(?P<pc>0x[0-9a-fA-F]{1,8}) bt=(?P<bt>[0-9a-fA-Fx,]*)(?: elf=(?P<elf>[0-9a-fA-F]{8}))?")
+LINE_RE = re.compile(r"crash=task=(?P<task>.+?) pc=(?P<pc>0x[0-9a-fA-F]{1,8}) bt=(?P<bt>[0-9a-fA-Fx,]*)(?: elf=(?P<elf>[0-9a-fA-F]{8}))?")
 
 
 def tool(name):
@@ -71,6 +71,9 @@ def cmd_decode(a):
     a2l = tool("xtensa-esp32-elf-addr2line")
     rc = 0
     for c in crashes:
+        if not a.elf and not c["elf"]:
+            sys.exit("this report has no elf= field (firmware before 1.1.0), so the build can't be looked up: "
+                     "pass --elf FILE with the ELF of the exact build that crashed")
         elf = a.elf or find_elf(a.order, c["elf"])
         got = sha_file(elf)[:8]
         if c["elf"] and c["elf"] != got:

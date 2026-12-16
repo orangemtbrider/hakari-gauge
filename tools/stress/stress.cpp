@@ -465,6 +465,7 @@ static bool loadCapture(const char *path, std::string &err) {
     if (fld[0].empty() || *e1 || fld[2].empty() || *e2 || lat < 0 || lat > 120000) { err = fmt("line %d: time or latency isn't a number", n); fclose(f); return false; }
     if (!cmdOk) { err = fmt("line %d: command '%s' isn't one", n, fld[1].c_str()); fclose(f); return false; }
     if (!unescapeReply(fld[3], reply)) { err = fmt("line %d: reply has a raw control byte or a bad escape", n); fclose(f); return false; }
+    if (fld[4] == "truncated") { err = fmt("line %d: the recorder cut this exchange off (too long to record whole); delete the line or record again", n); fclose(f); return false; }
     if (!fld[4].empty() && fld[4] != "timeout") { err = fmt("line %d: unknown flag '%s'", n, fld[4].c_str()); fclose(f); return false; }
     rp.by[fld[1]].push_back({ (int)lat, reply, fld[4] == "timeout" });
     if (t0 < 0) t0 = t;

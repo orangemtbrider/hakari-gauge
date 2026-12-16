@@ -87,7 +87,7 @@ import json, sys
 r = json.load(open(sys.argv[1])); fp, app = sys.argv[2:4]
 assert r["fingerprint"] == fp and r["board_mac"] == "aa:bb:cc:00:11:22" and r["fw_version"] == "9.9.9"
 assert len(r["git"]["commit"]) == 40 and isinstance(r["git"]["clean"], bool)
-assert r["toolchain"]["libraries"] and r["toolchain"]["esp32_core"] and "esptool" in r["toolchain"]["esptool"]
+assert r["toolchain"]["installed_libraries"] and r["toolchain"]["installed_esp32_cores"] and "esptool" in r["toolchain"]["esptool"]
 assert len(r["parts"]) == 4 and all(p["match"] and p["sha256"] == p["readback_sha256"] for p in r["parts"])
 assert [p for p in r["parts"] if p["name"] == "app"][0]["readback_sha256"] == app
 assert r["simulator"]["verified"].startswith(fp) and r["simulator"]["results"]

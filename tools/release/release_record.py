@@ -90,8 +90,11 @@ def cmd_write(a):
         "fingerprint": a.fp,
         "git": {"commit": git(a.root, "rev-parse", "HEAD"), "branch": git(a.root, "rev-parse", "--abbrev-ref", "HEAD"),
                 "clean": status == "", "changed_files": status.splitlines()[:20]},
-        "toolchain": {"esp32_core": sorted(os.listdir(CORE)) if os.path.isdir(CORE) else [],
-                      "libraries": libraries(), "esptool": esptool_ver, "esptool_path": a.esptool,
+        # What was installed when this board was flashed. arduino-cli builds with these
+        # (one core version and the pinned libraries on Alex's Mac); the fingerprint
+        # above is what pins the exact source, core and library files of the image.
+        "toolchain": {"installed_esp32_cores": sorted(os.listdir(CORE)) if os.path.isdir(CORE) else [],
+                      "installed_libraries": libraries(), "esptool": esptool_ver, "esptool_path": a.esptool,
                       "flash_unit_sha256": sha(os.path.join(a.root, "tools", "release", "flash_unit.sh"))},
         "board_mac": a.mac,
         "parts": parts,
