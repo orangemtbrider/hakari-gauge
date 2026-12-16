@@ -22,6 +22,7 @@
 #include "BluetoothSerial.h"   // the fake adapter below (also built for wired, unused there)
 #include <deque>
 #include <map>
+#include <set>
 #include <random>
 #include <vector>
 #include <functional>
@@ -63,12 +64,15 @@ void ledcWrite(int pin, int duty) {
 }
 
 static FILE *serialLog = nullptr;
+static bool serialCapOn = false;          // keep what the dash prints (checks on its USB output)
+static std::string serialCap;
 static std::deque<char> serialIn;
 HardwareSerialStub Serial;
-size_t HardwareSerialStub::write(uint8_t c) { if (serialLog) fputc(c, serialLog); return 1; }
+size_t HardwareSerialStub::write(uint8_t c) { if (serialLog) fputc(c, serialLog); if (serialCapOn) serialCap += (char)c; return 1; }
 int HardwareSerialStub::printf(const char *fmt, ...) {
   char b[512]; va_list ap; va_start(ap, fmt); int n = vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
   if (serialLog) fputs(b, serialLog);
+  if (serialCapOn) serialCap += b;
   return n;
 }
 int HardwareSerialStub::available() { return (int)serialIn.size(); }
@@ -200,6 +204,14 @@ struct Adapter {
   std::deque<Out> out;
   std::string header = "7DF";
   bool spaces = true;
+  bool echo = true;                     // ELM echo (on after power-up, ATZ, ATD; ATE0 turns it off)
+  int dropPct = 0;                      // % of mode 01 replies lost (NO DATA), never the same request twice in a row
+  std::map<std::string, bool> dropped;  // was this request's last reply the lost one?
+  bool slowSearch = false;              // key off: every bus search outlasts the dash's timeout (a slow K-line adapter)
+  std::set<std::string> garble;         // mode 01 requests ("010D", any reply count) always answered with a cut-off reply
+  uint32_t supervisionMs = 0;           // Bluetooth: how long a dead link still looks up (0 = notices at once)
+  bool dropping = false;                // power or range lost; the dash hasn't noticed yet
+  uint64_t dropAt = 0;
   long cmds = 0;
   std::map<std::string, long> cmdCount;
 };
@@ -256,6 +268,7 @@ static void checkCommand(const std::string &c) {
 
 static bool avoidElmColonCrash = false;   // E1 is fixed: fuzz with every reply
 static std::string injectOnce;
+static std::string injectFor = "01";      // injectOnce answers the next command starting with this
 static std::string hex2(int v) { char b[4]; snprintf(b, sizeof b, "%02X", v & 0xFF); return b; }
 static int clampi(float v, int lo, int hi) { return (int)std::max((float)lo, std::min((float)hi, roundf(v))); }
 
@@ -271,7 +284,9 @@ static std::string answer(const std::string &c, int &latencyMs) {
   };
   if (c.rfind("AT", 0) == 0) {
     latencyMs = irand(5, 30);
-    if (c == "ATZ" || c == "ATD") { latencyMs = 600; return c == "ATZ" ? "ELM327 v1.5" : "OK"; }
+    if (c == "ATZ" || c == "ATD") { latencyMs = 600; ad.echo = true; ad.spaces = true; ad.header = "7DF"; return c == "ATZ" ? "ELM327 v1.5" : "OK"; }
+    if (c == "ATE0") { ad.echo = false; return "OK"; }
+    if (c == "ATE1") { ad.echo = true; return "OK"; }
     if (c == "ATS0") { ad.spaces = false; return "OK"; }
     if (c == "ATS1") { ad.spaces = true; return "OK"; }
     if (c == "ATRV") return fmt("%.1fV", model(P_VOLTS, d));
@@ -282,8 +297,15 @@ static std::string answer(const std::string &c, int &latencyMs) {
   if (truck.ecuDead) { latencyMs = irand(200, 600); return "NO DATA"; }
   if (!truck.keyOn) {
     latencyMs = TRUCK_CAN ? irand(80, 200) : irand(300, 4500);
+    if (ad.slowSearch) latencyMs = irand(4500, 7000);
     if (TRUCK_CAN) return irand(0, 9) ? "NO DATA" : "CAN ERROR";
     return irand(0, 3) ? "NO DATA" : "BUS INIT: ...ERROR";
+  }
+  if (ad.garble.count(c.substr(0, 4))) return sp(c.size() >= 4 ? "41" + c.substr(2, 2) : "41");   // header, no value
+  if (ad.dropPct && c.rfind("01", 0) == 0) {
+    bool &was = ad.dropped[c.substr(0, 4)];
+    if (!was && irand(0, 99) < ad.dropPct) { was = true; return "NO DATA"; }
+    was = false;
   }
   if (c == "0100" || c == "01001") {
     if (d < 6 && !TRUCK_CAN) latencyMs = 4800;        // K-line wake-up on the first request
@@ -498,24 +520,39 @@ static bool replayAnswer(const std::string &cmd, int &lat, std::string &text) {
 }
 
 static std::string lastCmd, lastReply;
+// Turnaround: from a reply's '>' reaching the dash to the dash's next command
+static uint64_t promptAt = 0;
+static double turnSumMs = 0; static long turnN = 0;
 static void queueOut(const std::string &s, int latencyMs, bool prompt = true) {
   lastReply = s + (prompt ? "\r\r>" : "");
   uint64_t t = simUs + (uint64_t)latencyMs * 1000;
   for (char ch : s) ad.out.push_back({ t, ch });
-  if (prompt) { ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '>' }); }
+  if (prompt) { ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '\r' }); ad.out.push_back({ t, '>' }); promptAt = t; }
+}
+// The adapter loses power and comes back with the Bluetooth link still up (a cheap
+// adapter on a sagging socket): defaults again (echo on, spaces on, header 7DF)
+// and its start-up banner, unasked.
+static void adReboot() {
+  ad.echo = true; ad.spaces = true; ad.header = "7DF";
+  ad.out.clear(); ad.rx.clear();
+  queueOut("\r\rELM327 v1.5", 600);
 }
 
+bool fakeBtConnected();
 void fakeBtWrite(uint8_t c) {
-  if (!ad.linked) return;
+  if (!ad.linked || !fakeBtConnected() || ad.dropping) return;
   if (c != '\r') { if (ad.rx.size() < 200) ad.rx += (char)c; return; }
   std::string cmd;
   for (char ch : ad.rx) if (ch != ' ') cmd += (char)toupper((unsigned char)ch);
   ad.rx.clear();
   ad.cmds++; ad.cmdCount[cmd]++; lastCmd = cmd;
+  if (promptAt && promptAt <= simUs) { turnSumMs += (simUs - promptAt) / 1000.0; turnN++; }
+  promptAt = 0;
   checkCommand(cmd);
   ad.out.clear();                                    // a new command: the adapter drops what it was saying
+  if (ad.echo) { for (char ch : cmd) ad.out.push_back({ simUs, ch }); ad.out.push_back({ simUs, '\r' }); }
   if (ad.mode == AD_SILENT) return;
-  if (!injectOnce.empty() && cmd.rfind("01", 0) == 0) {
+  if (!injectOnce.empty() && cmd.rfind(injectFor, 0) == 0) {
     uint64_t t = simUs + 100000;
     for (char ch : injectOnce) ad.out.push_back({ t, ch });
     ad.out.push_back({ t, '>' });
@@ -551,7 +588,17 @@ void fakeBtWrite(uint8_t c) {
   }
   queueOut(a, lat);
 }
-bool fakeBtConnected() { return ad.linked && ad.powered && ad.inRange; }
+bool fakeBtConnected() {
+  if (!ad.linked) return false;
+  bool here = ad.powered && ad.inRange;
+  if (!ad.supervisionMs) return here;
+  // A link that dies (adapter unpowered or out of range) still looks up for the
+  // supervision timeout (~20 s on many adapters), with no data. A power blip
+  // shorter than that rebooted the adapter: the link is gone all the same.
+  if (!here && !ad.dropping) { ad.dropping = true; ad.dropAt = simUs; ad.out.clear(); ad.rx.clear(); promptAt = 0; }
+  if (ad.dropping && simUs - ad.dropAt >= (uint64_t)ad.supervisionMs * 1000) { ad.linked = false; ad.dropping = false; return false; }
+  return true;
+}
 int fakeBtAvailable() {
   if (!fakeBtConnected()) { ad.out.clear(); simUs += 50; return 0; }
   int n = 0;
@@ -576,7 +623,7 @@ bool fakeBtConnect(const std::string &target, bool byAddress) {
     if (here) scanRes.devs.push_back({ ad.name, ad.addr });
   }
   simUs += (uint64_t)(byAddress ? (here && match ? 2500 : 6000) : (here && match ? 9000 : 20000)) * 1000;
-  if (here && match) { ad.linked = true; ad.out.clear(); ad.rx.clear(); ad.header = "7DF"; ad.spaces = true; btConnectOk++; return true; }
+  if (here && match) { ad.linked = true; ad.dropping = false; ad.out.clear(); ad.rx.clear(); ad.header = "7DF"; ad.spaces = true; ad.echo = true; btConnectOk++; return true; }
   return false;
 }
 BTScanResults *fakeBtScan() { return &scanRes; }
@@ -930,11 +977,19 @@ static void checkState() {
 
 // One pass of the board's loop(), plus the time it would take
 static uint64_t stepUs = 2000;
+// Ground truth: the distance the truck really covered (its speedometer speed, tyre
+// correction applied, as the dash would count it), whatever the dash heard
+static double truthM = 0; static uint64_t truthUs = 0;
+static void truthTick() {
+  double dt = (simUs - truthUs) / 1e6; truthUs = simUs;
+  if (truck.keyOn && dt > 0) truthM += model(P_SPEED, nowS() - truck.keyOnAt) * SPEED_CORRECTION / 3.6 * dt;
+}
 static void step() {
   driveTouch();
   loop();
   loops++;
   simUs += stepUs;
+  truthTick();
   checkState();
 }
 static void runFor(double seconds, std::function<void()> each = nullptr) {
@@ -1803,6 +1858,143 @@ static void scnPower() {
 
 // Replay a capture: the always-on checks run, plus the capture's own expectations.
 static PidId expectPid(const std::string &n) { return n == "TRANS" ? P_TRANS : n == "COOLANT" ? P_COOLANT : P_COUNT; }
+
+// The link to the adapter (audit tier 1, docs/specs/2026-12-16-firmware-audit.md):
+// how fast the dash turns a reply round, what a lost reply costs the km count, how
+// soon a reading that stopped coming stops showing, and the adapter failing in the
+// ways real ones do (reboot with the link up, a slow Bluetooth drop, STOPPED).
+static void scnLink() {
+  truck.ambient = 20;
+  { Preferences p; p.putUInt("odoM", 250000000u); p.putUInt("oilAtM", 247000000u); }
+  bootDash(); keyOn();
+  if (!recovers(120, "first connect")) return;
+  page = PAGE_MAIN; fullRedraw();
+  runFor(120);                                              // past the first minute's idle
+
+  // 1) Turnaround and no false "--" on a clean link
+  turnSumMs = 0; turnN = 0;
+  long blankSpd = 0, blankRpm = 0, samples = 0;
+  double gapMax[2] = { 0, 0 }; uint32_t lastGood[2] = { 0, 0 };
+  auto watch = [&]() {
+    if (!liveNow()) return;
+    samples++;
+    if (formatValue(P_SPEED) == "--") blankSpd++;
+    if (onTruck(P_RPM) && formatValue(P_RPM) == "--") blankRpm++;
+    PidId ids[2] = { P_SPEED, P_RPM };
+    for (int k = 0; k < 2; k++) {
+      if (rd[ids[k]].lastGoodMs != lastGood[k]) {
+        if (lastGood[k]) gapMax[k] = std::max(gapMax[k], (double)(rd[ids[k]].lastGoodMs - lastGood[k]));
+        lastGood[k] = rd[ids[k]].lastGoodMs;
+      }
+    }
+  };
+  double s0 = truthM, d0 = tripDistM;
+  runFor(10 * 60, watch);
+  double cleanErr = (tripDistM - d0) / std::max(1.0, truthM - s0) - 1;
+#if OBD_LINK == OBD_LINK_BT
+  double turn = turnN ? turnSumMs / turnN : 0;
+  info(fmt("link: %ld exchanges, %.1f ms from a reply's prompt to the next command on average", turnN, turn));
+  expect(turnN > 0 && turn < 6, "link: the next command goes out within 6 ms of a reply's end", fmt("%.1f ms average over %ld", turn, turnN));
+#endif
+  info(fmt("link: longest gap between good readings, clean link: speed %.0f ms, rpm %.0f ms", gapMax[0], gapMax[1]));
+  expect(blankSpd == 0 && blankRpm == 0, "link: speed and rpm never show -- on a clean link",
+         fmt("speed -- %ld, rpm -- %ld of %ld samples", blankSpd, blankRpm, samples));
+  info(fmt("distance: clean link counted %.1f m of %.1f m (%+.2f%%)", tripDistM - d0, truthM - s0, cleanErr * 100));
+  expect(fabs(cleanErr) < 0.005, "distance: within 0.5% of the truck's on a clean link", fmt("%+.2f%%", cleanErr * 100));
+
+  // 2) 5% of replies lost: the km count shouldn't lose 5%
+  ad.dropPct = 5; blankSpd = blankRpm = samples = 0;
+  s0 = truthM; d0 = tripDistM;
+  runFor(10 * 60, watch);
+  ad.dropPct = 0;
+  double lossyErr = (tripDistM - d0) / std::max(1.0, truthM - s0) - 1;
+  info(fmt("distance: with 5%% of replies lost counted %.1f m of %.1f m (%+.2f%%)", tripDistM - d0, truthM - s0, lossyErr * 100));
+  expect(fabs(lossyErr) < 0.005, "distance: within 0.5% of the truck's with 5% of replies lost", fmt("%+.2f%%", lossyErr * 100));
+  expect(blankSpd == 0, "link: one lost reply doesn't blank the speed", fmt("speed -- %ld of %ld samples", blankSpd, samples));
+
+  // 3) Speed stops coming (its reply cut off every time): -- within 3.5 s, not 10
+  ad.garble.insert("010D");
+  double t0 = nowS(), blankAt = -1;
+  runFor(12, [&]() { if (blankAt < 0 && formatValue(P_SPEED) == "--") blankAt = nowS() - t0; });
+  ad.garble.clear();
+  // 3 s, or 3 of this truck's usual gaps between speed readings when they come slower (K-line)
+  double blankLimit = std::max(3.5, 3 * gapMax[0] / 1000 + 0.5);
+  expect(blankAt >= 0 && blankAt <= blankLimit, "link: a speed that stopped coming shows -- within 3 s (or 3 usual gaps)",
+         fmt("after %.1f s (limit %.1f s)", blankAt, blankLimit));
+  recovers(30, "speed back");
+
+#if OBD_LINK == OBD_LINK_BT
+  // 4) The adapter reboots with the link up: echo back on, spaces on, header 7DF, banner
+  long ate0 = ad.cmdCount["ATE0"], beeps0 = beeps;
+  adReboot();
+  t0 = nowS(); double backAt = -1;
+  runFor(30, [&]() { if (backAt < 0 && conn == CS_RUNNING && liveNow() && !ad.echo) backAt = nowS() - t0; });
+  expect(ad.cmdCount["ATE0"] > ate0 && !ad.echo, "adapter: rebooted with the link up, set up again", fmt("ATE0 sent %ld times since, echo %d", ad.cmdCount["ATE0"] - ate0, ad.echo));
+  expect(backAt >= 0 && backAt <= 15, "adapter: back to live readings within 15 s of a reboot", fmt("after %.1f s", backAt));
+  expect(beeps == beeps0, "adapter: setting it up again mid-drive doesn't beep", fmt("%ld beeps", beeps - beeps0));
+  recovers(60, "after reboot");
+
+  // 5a) A late reply glued in front of the real one: an RPM reply whose bytes read
+  // "41 0D" (4163 rpm), then the speed. Read loosely, the speed is 0x41 = 65 km/h.
+  truck.force[P_SPEED] = 60;
+  runFor(5);
+  int wrong = 0;
+  injectFor = "010D";
+  for (int i = 0; i < 5; i++) {
+    injectOnce = "410C410D\r410D3C\r\r";
+    runFor(3, [&]() { if (rd[P_SPEED].valid && fabsf(rd[P_SPEED].value - 65 * SPEED_CORRECTION) < 0.01f) wrong++; });
+  }
+  injectFor = "01"; injectOnce.clear();
+  truck.force.erase(P_SPEED);
+  expect(wrong == 0, "link: a late reply glued on doesn't read as the speed", fmt("speed read 65 for %d steps", wrong));
+
+  // 5) STOPPED instead of an answer: survived, readings stay live
+  for (int i = 0; i < 5; i++) { injectOnce = "STOPPED\r\r"; runFor(3); }
+  expect(recovers(15, "after STOPPED") && conn == CS_RUNNING, "adapter: STOPPED replies are survived", "");
+
+  // 6) A slow Bluetooth drop: the adapter loses power for 3 s, the link looks up for 20 s
+  ad.supervisionMs = 20000;
+  ad.powered = false;
+  t0 = nowS(); double spdBlank = -1, statusAt = -1;
+  runFor(3, [&]() { if (spdBlank < 0 && formatValue(P_SPEED) == "--") spdBlank = nowS() - t0; });
+  ad.powered = true;
+  runFor(57, [&]() {
+    if (spdBlank < 0 && formatValue(P_SPEED) == "--") spdBlank = nowS() - t0;
+    if (statusAt < 0 && shownStatus != "ECU OK") statusAt = nowS() - t0;
+  });
+  expect(spdBlank >= 0 && spdBlank <= blankLimit + 1, "adapter: speed shows -- soon after the adapter goes quiet", fmt("after %.1f s (limit %.1f s)", spdBlank, blankLimit + 1));
+  expect(statusAt >= 0 && statusAt <= 12, "adapter: the status line says so within 12 s", fmt("after %.1f s", statusAt));
+  expect(recovers(60, "after slow drop"), "adapter: back after a slow Bluetooth drop", "");
+  ad.supervisionMs = 0;
+#endif
+
+  // 6b) The new status text is no wider than the widest one before it, so the header
+  // badge between the name and the status keeps at least the room it had
+  const char *st = OBD_LINK == OBD_LINK_WIRED ? "OBD LINK SILENT" : "ADAPTER SILENT";
+  int w = smoothWidth(FONT_SMALL, st, 1), wOld = smoothWidth(FONT_SMALL, "ECU NOT RESPONDING", 1);
+  expect(w <= wOld, "adapter: the new status text is no wider than ECU NOT RESPONDING", fmt("%d px vs %d px", w, wOld));
+
+  // 6c) Key off with a slow bus search (every probe outlasts the timeout): no set-up loop
+  long restarts0 = adapterRestarts, beepsK = beeps;
+  ad.slowSearch = true; keyOff();
+  runFor(10 * 60);
+  expect(adapterRestarts == restarts0 && beeps == beepsK && shownStatus == "KEY OFF?",
+         "adapter: key off with a slow bus search isn't taken for a dead adapter",
+         fmt("%ld restarts, %ld beeps, status '%s'", adapterRestarts - restarts0, beeps - beepsK, shownStatus.c_str()));
+  ad.slowSearch = false; keyOn();
+  recovers(120, "key on after slow search");
+
+  // 7) diag reports the heap and the longest loop pass
+  serialCapOn = true; serialCap.clear();
+  printDiag();
+  serialCapOn = false;
+  bool hasHeap = serialCap.find("heap_free=") != std::string::npos && serialCap.find("heap_min=") != std::string::npos &&
+                 serialCap.find("heap_block=") != std::string::npos;
+  size_t lm = serialCap.find("loop_max_ms=");
+  long loopMax = lm == std::string::npos ? -1 : atol(serialCap.c_str() + lm + 12);
+  expect(hasHeap && loopMax > 0, "diag: heap numbers and the longest loop pass", fmt("heap %d loop_max_ms %ld", hasHeap, loopMax));
+}
+
 static void scnReplay(const char *path) {
 #if OBD_LINK == OBD_LINK_WIRED
   fail("replay: runs on the Bluetooth build", "this is the wired build"); return;
@@ -1887,7 +2079,7 @@ int main(int argc, char **argv) {
 #ifdef STRESS_ASAN
   __sanitizer_set_death_callback(onDeath);
 #endif
-  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn|power|replay FILE|record FILE [options]\n", argv[0]); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s drive|fuzz|churn|touch|rollover|values|nvs|render|parked|elmcrash|trip|movetruck|transcheck|thermolearn|power|link|replay FILE|record FILE [options]\n", argv[0]); return 2; }
   std::string scn = argv[1];
   long n = -1; const char *out = ".";
   for (int i = 2; i < argc; i++) {
@@ -1916,6 +2108,7 @@ int main(int argc, char **argv) {
   else if (scn == "transcheck") scnTransCheck();
   else if (scn == "thermolearn") scnThermoLearn();
   else if (scn == "power") scnPower();
+  else if (scn == "link") scnLink();
   else if (scn == "replay") scnReplay(out);
   else if (scn == "record") scnRecord(out, n < 0 ? 10 : n);
   else { fprintf(stderr, "unknown scenario\n"); return 2; }

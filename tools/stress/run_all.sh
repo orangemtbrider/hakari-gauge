@@ -36,6 +36,7 @@ for p in $PROFILES; do
   [[ -z "$WIRED" ]] && run $p elmcrash elmcrash &   # adapter text faults: Bluetooth only
   run $p trip trip &
   run $p power power &
+  run $p link link &
   wait
 done
 # Record and replay (Bluetooth: the recorder sits on the adapter link): the round trip on

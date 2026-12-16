@@ -21,7 +21,7 @@ grep -E '^#define TOYOTA_EXT_(REQ|ECHO) ' "$SKETCH" >> "$BUILD/fns.inc"
 # One-line helpers and constants (units, fuel economy)
 grep -E '^(float cToF|float kmToMi|long metresToUnits|long kmToUnits|const float AFR_PETROL|const float FUEL_G_PER_L|float fuelRateLph|float lPer100|float l100ToMpg)' "$SKETCH" >> "$BUILD/fns.inc"
 for f in '^String decodeDtc' '^uint8_t hexByte' '^String replyHex' '^bool parseCodes' '^bool clearConfirmed' \
-         '^bool maskHasPid' '^bool hexAfter' '^bool parseVolts' '^int decodeReply' '^float slopePerMin' '^bool newPress' '^String nearbyLine' '^bool isObdName' '^int pickRowAt' \
+         '^bool maskHasPid' '^bool hexAfter' '^bool framedReply' '^bool parseVolts' '^int decodeReply' '^float slopePerMin' '^bool newPress' '^String nearbyLine' '^bool isObdName' '^int pickRowAt' \
          '^uint16_t blend565' '^const SGlyph \*glyphFor' '^int smoothWidth' '^void rainbowRGB' \
          '^int decodeToyotaExt' '^bool isCan11' '^bool isCanAny'; do
   awk "/$f/,/^}/" "$SKETCH" >> "$BUILD/fns.inc"

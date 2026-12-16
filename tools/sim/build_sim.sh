@@ -44,7 +44,8 @@ cp "$SKETCH"/*.h "$BUILD/" 2>/dev/null || true   # font_smooth.h and other sketc
 [[ "$MODE" == runtime ]] && cp "$HERE/theme_runtime.h" "$BUILD/theme.h"
 cp "$HERE/dash_sim.cpp" "$BUILD/"
 mkdir -p "${OUT:h}"
-"${CXX[@]}" "${EXTRA[@]}" -I "$BUILD" -c "$BUILD/dash_sim.cpp" -o "$BUILD/dash_sim.o"
+# HAKARI_HOST: leave out the board-only parts (core dump, reset-reason checks), as the stress build does
+"${CXX[@]}" "${EXTRA[@]}" -DHAKARI_HOST -I "$BUILD" -c "$BUILD/dash_sim.cpp" -o "$BUILD/dash_sim.o"
 # Link to a new file, then move it in place: macOS kills a binary overwritten in place
 c++ -o "$BUILD/dash_sim" "$BUILD/dash_sim.o" "$LIB"/*.o
 mv -f "$BUILD/dash_sim" "$OUT"
